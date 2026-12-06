@@ -34,7 +34,7 @@ public final class MainActivity extends Activity {
         ScrollView sc=new ScrollView(this);sc.setFillViewport(true);sc.setBackgroundColor(PAPER);sc.setClipToPadding(false);
         content=new LinearLayout(this);content.setOrientation(LinearLayout.VERTICAL);content.setPadding(dp(22),dp(22),dp(22),dp(28));sc.addView(content,new ScrollView.LayoutParams(-1,-2));setContentView(sc);
         if(Build.VERSION.SDK_INT>=35)sc.setOnApplyWindowInsetsListener((v,insets)->{android.graphics.Insets i=insets.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout());v.setPadding(i.left,i.top,i.right,i.bottom);return insets;});
-        TextView eyebrow=text("CLOUD LISTEN  /  0.1.1",11,RED,true);content.addView(eyebrow);space(content,8);
+        TextView eyebrow=text("CLOUD LISTEN  /  0.1.2",11,RED,true);content.addView(eyebrow);space(content,8);
         content.addView(text("云听助手",34,INK,true));space(content,5);content.addView(text("免费听 · 拼图任务前台辅助",15,SECOND,false));space(content,24);
         LinearLayout hero=panel();content.addView(hero);hero.addView(text("本次目标",12,SECOND,false));space(hero,5);hero.addView(text("24 小时免费听",27,INK,true));space(hero,16);
         count=text("0 块  /  0 轮",22,RED,true);hero.addView(count);space(hero,5);runState=text("尚未启动",13,SECOND,false);hero.addView(runState);space(content,14);
@@ -44,11 +44,19 @@ public final class MainActivity extends Activity {
         LinearLayout line=new LinearLayout(this);line.setGravity(Gravity.CENTER_VERTICAL);TextView limit=text("本次最多广告轮数",14,INK,false);line.addView(limit,new LinearLayout.LayoutParams(0,-2,1));limitValue=text("8 轮",14,RED,true);line.addView(limitValue);options.addView(line);
         rounds=new SeekBar(this);rounds.setMax(11);rounds.setProgress(7);options.addView(rounds,new LinearLayout.LayoutParams(-1,dp(46)));rounds.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){public void onStartTrackingTouch(SeekBar s){}public void onStopTrackingTouch(SeekBar s){}public void onProgressChanged(SeekBar s,int n,boolean u){limitValue.setText((n+1)+" 轮");}});
         ocr=new CheckBox(this);ocr.setText("本地 OCR 补充识别（Android 11+）");ocr.setTextColor(INK);ocr.setTextSize(13);ocr.setChecked(Build.VERSION.SDK_INT>=30);ocr.setEnabled(Build.VERSION.SDK_INT>=30);options.addView(ocr);space(options,5);
-        options.addView(text("只在网易云前台读取界面；外部应用只检查包名，不读取其页面、不点击任何按钮。悬浮状态条可拖动。",12,SECOND,false));space(content,18);
-        consent=new CheckBox(this);consent.setText("我已了解：这是前台辅助，会执行真实广告任务；自动化可能违反活动规则，遇到异常应停止。仅在我允许的设备和账号使用。");consent.setTextSize(13);consent.setTextColor(INK);content.addView(consent);space(content,14);
-        start=button("启动拼图任务",true);content.addView(start);start.setOnClickListener(v->{ListenService s=ListenService.current();if(s!=null&&consent.isChecked())s.startRun(rounds.getProgress()+1,ocr.isChecked());update();});space(content,8);
+        options.addView(text("自动寻找免费听标签；跨应用打开确认自动处理。仅识别网易云页面及系统跳转弹窗，外部广告应用只检查包名。",12,SECOND,false));space(content,18);
+        android.content.SharedPreferences prefs=getSharedPreferences("settings",MODE_PRIVATE);
+        rounds.setProgress(Math.max(0,Math.min(11,prefs.getInt("rounds",8)-1)));
+        ocr.setChecked(Build.VERSION.SDK_INT>=30&&prefs.getBoolean("ocr",true));
+        consent=new CheckBox(this);consent.setText("我同意在本机运行前台辅助、自动打开广告所需的外部应用。真实隐私权限仍由我本人决定。自动化可能违反活动规则。");consent.setTextSize(13);consent.setTextColor(INK);consent.setChecked(prefs.getBoolean("consent",false));content.addView(consent);space(content,14);
+        start=button("开始任务",true);content.addView(start);start.setOnClickListener(v->{
+            ListenService s=ListenService.current();if(s!=null&&consent.isChecked()){
+                prefs.edit().putBoolean("consent",true).putInt("rounds",rounds.getProgress()+1).putBoolean("ocr",ocr.isChecked()).apply();
+                s.startRun(rounds.getProgress()+1,ocr.isChecked());
+            }update();
+        });space(content,8);
         stop=button("停止当前任务",false);content.addView(stop);stop.setOnClickListener(v->{ListenService s=ListenService.current();if(s!=null)s.stop("已手动停止");update();});
-        consent.setOnCheckedChangeListener((v,checked)->update());space(content,16);
+        consent.setOnCheckedChangeListener((v,checked)->{prefs.edit().putBoolean("consent",checked).apply();update();});space(content,16);
         content.addView(text("使用说明：先在无障碍设置启用服务，再手动启动任务。保持屏幕点亮；锁屏、无法识别的广告或奖励未确认时会暂停。Android 13+ 侧载安装可能需要在系统应用详情中允许受限设置（是否提供此选项由系统决定）。",12,SECOND,false));space(content,12);
         content.addView(text("开发预览版 · 非网易云官方应用",11,SECOND,false));update();
     }

@@ -45,7 +45,11 @@ public final class ListenService extends AccessibilityService {
     private TextView overlayStatus;
     private String status="等待启动";
     private int confirmed, attempts;
-    private static final String[] TAB={"免费听"};
+    private int observedWindowId=-1;
+    private String observedPackage="";
+    private int stripDirection;
+    private long lastNavigationGesture;
+    private static final String[] TAB=Rules.TAB;
 
     static ListenService current() { return connected; }
     String status() {return status;}
@@ -63,7 +67,9 @@ public final class ListenService extends AccessibilityService {
         if(engine.active())return false;
         allowOcr=useOcr && Build.VERSION.SDK_INT>=30;
         if(allowOcr && recognizer==null){try{recognizer=TextRecognition.getClient(new ChineseTextRecognizerOptions.Builder().build());}catch(RuntimeException e){allowOcr=false;}}
-        engine=new Engine(max);generation++;ocr=null;previousOcr=null;confirmed=attempts=0;engine.start(now());
+        engine=new Engine(max);generation++;ocr=null;previousOcr=null;confirmed=attempts=0;
+        observedWindowId=-1;observedPackage="";stripDirection=0;lastNavigationGesture=0;
+        engine.start(now());
         showOverlay();updateStatus();
         if(!engine.active())return false;
         if(!launchMusic()){stop("找不到网易云音乐或无法启动，请确认已安装");return false;}
@@ -80,8 +86,8 @@ public final class ListenService extends AccessibilityService {
             // Only exact NetEase reward phrases. Never retain or log notification content.
             for(CharSequence t:e.getText())if(t!=null)engine.toast(Rules.MUSIC,t.toString(),now());
         }
-        // Clear OCR on actual window changes; content changes can happen every video frame.
-        if(e.getEventType()==AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED){ocr=null;previousOcr=null;generation++;}
+        // Our status overlay can emit frequent window/content events. Only the
+        // active window identity observed in tick() invalidates screenshot matches.
     }
     private final Runnable loop=new Runnable(){@Override public void run(){
         if(!engine.active())return;
@@ -95,10 +101,29 @@ public final class ListenService extends AccessibilityService {
         AccessibilityNodeInfo root=getRootInActiveWindow();
         String pkg=root==null||root.getPackageName()==null?"":root.getPackageName().toString();
         long time=now();
+        int windowId=root==null?-1:root.getWindowId();
+        if(windowId!=observedWindowId||!pkg.equals(observedPackage)){
+            observedWindowId=windowId;observedPackage=pkg;generation++;ocr=null;previousOcr=null;
+        }
         if(!Rules.MUSIC.equals(pkg)){
-            release(root);ocr=null;previousOcr=null;
-            Engine.Action action=engine.tick(new Engine.Screen(pkg,"",false,false,false,false),time);
-            if(action==Engine.Action.RETURN_MUSIC && !launchMusic())engine.actionFailed(action,time);
+            ocr=null;previousOcr=null;
+            // Inspect only known system UI surfaces. No external app screenshots,
+            // no external app content collection, and no generic permission grants.
+            List<Label> dialogLabels=new ArrayList<>();
+            if(root!=null&&Rules.systemDialogHost(pkg))collect(root,dialogLabels,new int[]{0},0);
+            String joined=joined(dialogLabels);
+            boolean permission=Rules.permissionPrompt(pkg,joined);
+            boolean prompt=Rules.launchPrompt(pkg,joined);
+            boolean confirm=prompt&&find(dialogLabels,Rules.LAUNCH_CONFIRM)!=null;
+            // A recognized but inaccessible dialog must pause instead of counting dwell.
+            Engine.Screen screen=new Engine.Screen(pkg,"",false,false,false,false,false,false,
+                    confirm,permission||(prompt&&!confirm));
+            Engine.Action action=engine.tick(screen,time);
+            boolean ok=true;
+            if(action==Engine.Action.RETURN_MUSIC)ok=launchMusic();
+            else if(action==Engine.Action.CONFIRM_LAUNCH)ok=confirmOpenApp(pkg,windowId);
+            release(root);
+            if(!ok)engine.actionFailed(action,time);
             updateStatus();return;
         }
         List<Label> labels=new ArrayList<>();
@@ -111,11 +136,27 @@ public final class ListenService extends AccessibilityService {
                 for(Label l:frame.labels)for(Label old:previousOcr.labels)if(Rules.norm(l.text).equals(Rules.norm(old.text))&&Rect.intersects(l.bounds,old.bounds)){screenLabels.add(l);break;}
             }
             for(Label l:frame.labels)text.append(l.text).append('\n');}
-        Engine.Screen screen=new Engine.Screen(pkg,text.toString(),find(screenLabels,TAB)!=null,find(screenLabels,Rules.ENTRY)!=null,find(screenLabels,Rules.JUMP)!=null,find(screenLabels,Rules.CLOSE)!=null);
+        List<Label> navTop=navRegion(screenLabels,true), navBottom=navRegion(screenLabels,false);
+        Rect strip=findTabStrip(navTop);
+        String joined=Rules.norm(text.toString());
+        // In-app confirmations must be backed by an actual accessibility button;
+        // OCR-only '允许' is never clicked as authorization.
+        String treeText=joined(labels);
+        boolean prompt=Rules.launchPrompt(pkg,treeText);
+        boolean confirm=prompt&&find(labels,Rules.LAUNCH_CONFIRM)!=null;
+        boolean permission=Rules.permissionPrompt(pkg,treeText);
+        boolean puzzle=Rules.puzzlePage(joined);
+        boolean entry=find(screenLabels,Rules.ENTRY)!=null;
+        Engine.Screen screen=new Engine.Screen(pkg,text.toString(),
+            find(navTop,TAB)!=null,entry,find(screenLabels,Rules.JUMP)!=null,find(screenLabels,Rules.CLOSE)!=null,
+            find(navBottom,Rules.HOME)!=null,strip!=null,confirm,permission||(prompt&&!confirm));
         Engine.Action action=engine.tick(screen,time);
         boolean ok=true;
         switch(action){
-            case OPEN_TAB:ok=click(root,screenLabels,TAB);break;
+            case OPEN_HOME:ok=click(root,navBottom,Rules.HOME);break;
+            case REVEAL_TAB:ok=revealTabStrip(strip);break;
+            case OPEN_TAB:ok=click(root,navTop,TAB);break;
+            case CONFIRM_LAUNCH:ok=confirmOpenApp(pkg,windowId);break;
             case OPEN_AD:ok=click(root,screenLabels,Rules.ENTRY);break;
             case JUMP:ok=click(root,screenLabels,Rules.JUMP);break;
             case CLOSE_AD:ok=click(root,screenLabels,Rules.CLOSE);break;
@@ -125,7 +166,7 @@ public final class ListenService extends AccessibilityService {
         }
         release(root);
         if(action!=Engine.Action.NONE && action!=Engine.Action.STOP){generation++;ocr=null;previousOcr=null;if(!ok)engine.actionFailed(action,time);}
-        if(engine.active() && action==Engine.Action.NONE && allowOcr && !ocrBusy && time-lastCapture>=1000 && needsOcr(screen))capture();
+        if(engine.active() && action==Engine.Action.NONE && allowOcr && !ocrBusy && time-lastCapture>=1000 && needsOcr(screen) && !screen.permissionPrompt && !screen.launchConfirm)capture();
         updateStatus();
     }
     private boolean needsOcr(Engine.Screen screen){
@@ -145,6 +186,71 @@ public final class ListenService extends AccessibilityService {
         try{Intent i=getPackageManager().getLaunchIntentForPackage(Rules.MUSIC);if(i==null)return false;i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);startActivity(i);return true;}catch(RuntimeException e){return false;}
     }
     private boolean stillMusic(){AccessibilityNodeInfo n=getRootInActiveWindow();try{return n!=null&&Rules.MUSIC.contentEquals(n.getPackageName()==null?"":n.getPackageName());}finally{release(n);}}
+    private static String joined(List<Label> labels){
+        StringBuilder b=new StringBuilder();for(Label l:labels)b.append(l.text).append('\n');return Rules.norm(b.toString());
+    }
+    // A launch action is permitted only if the freshly read, same active window
+    // explicitly asks to open another app. No coordinates/gestures for system dialogs.
+    private boolean confirmOpenApp(String expectedPackage,int expectedWindow){
+        if(!Rules.MUSIC.equals(expectedPackage)&&!Rules.systemDialogHost(expectedPackage))return false;
+        AccessibilityNodeInfo fresh=getRootInActiveWindow();
+        try{
+            if(fresh==null||fresh.getWindowId()!=expectedWindow||fresh.getPackageName()==null||
+                    !expectedPackage.contentEquals(fresh.getPackageName()))return false;
+            List<Label> labels=new ArrayList<>();collect(fresh,labels,new int[]{0},0);
+            String text=joined(labels);
+            if(!Rules.launchPrompt(expectedPackage,text)||Rules.permissionPrompt(expectedPackage,text))return false;
+            Label button=find(labels,Rules.LAUNCH_CONFIRM);
+            return button!=null&&clickNode(fresh,button,new int[]{0},0);
+        }finally{release(fresh);}
+    }
+    private android.util.DisplayMetrics screenMetrics(){
+        android.util.DisplayMetrics metrics=new android.util.DisplayMetrics();
+        wm.getDefaultDisplay().getRealMetrics(metrics);return metrics;
+    }
+    private List<Label> navRegion(List<Label> labels,boolean top){
+        android.util.DisplayMetrics m=screenMetrics();
+        List<Label> out=new ArrayList<>();
+        for(Label l:labels){
+            Rect b=l.bounds;
+            if(b.isEmpty()||b.centerX()<0||b.centerX()>=m.widthPixels)continue;
+            if(top?b.centerY()>0&&b.centerY()<=m.heightPixels*.32f:
+                    b.centerY()>=m.heightPixels*.67f&&b.centerY()<m.heightPixels)out.add(l);
+        }
+        return out;
+    }
+    // Require two independently labeled, horizontally aligned top tabs.
+    // The swipe region is derived from observed labels, not a phone-model coordinate.
+    private Rect findTabStrip(List<Label> top){
+        android.util.DisplayMetrics m=screenMetrics();
+        for(Label first:top){
+            if(!Rules.exact(first.text,Rules.STRIP))continue;
+            for(Label second:top){
+                if(first==second||!Rules.exact(second.text,Rules.STRIP)||
+                   Rules.norm(first.text).equals(Rules.norm(second.text)))continue;
+                if(Math.abs(first.bounds.centerY()-second.bounds.centerY())>dp(22)||
+                   Math.abs(first.bounds.centerX()-second.bounds.centerX())<dp(34))continue;
+                Rect row=new Rect(first.bounds);row.union(second.bounds);
+                for(Label other:top)if(Rules.exact(other.text,Rules.STRIP)&&
+                    Math.abs(other.bounds.centerY()-first.bounds.centerY())<=dp(22))row.union(other.bounds);
+                if(row.width()>=m.widthPixels*.13f&&row.height()<=dp(75)){
+                    row.left=Math.max(dp(14),row.left-dp(18));row.right=Math.min(m.widthPixels-dp(14),row.right+dp(18));return row;
+                }
+            }
+        }
+        return null;
+    }
+    private boolean revealTabStrip(Rect row){
+        if(row==null||!stillMusic()||now()-lastNavigationGesture<1700)return false;
+        android.util.DisplayMetrics m=screenMetrics();
+        float y=row.centerY(),left=Math.max(dp(20),row.left),right=Math.min(m.widthPixels-dp(20),row.right);
+        if(right-left<dp(65)||y<=0||y>m.heightPixels*.32f)return false;
+        boolean towardEnd=(stripDirection++%3)!=2;
+        Path path=new Path();path.moveTo(towardEnd?right:left,y);path.lineTo(towardEnd?left:right,y);
+        lastNavigationGesture=now();
+        return dispatchGesture(new GestureDescription.Builder().addStroke(new GestureDescription.StrokeDescription(path,0,330)).build(),
+                new GestureResultCallback(){@Override public void onCancelled(GestureDescription gesture){}},handler);
+    }
     private static final class Label{
         final String text;final Rect bounds;final boolean fromOcr;
         Label(String text,Rect bounds,boolean fromOcr){this.text=text;this.bounds=new Rect(bounds);this.fromOcr=fromOcr;}
@@ -184,8 +290,14 @@ public final class ListenService extends AccessibilityService {
         if(!l.fromOcr&&clickNode(root,l,new int[]{0},0))return true;
         // Screen coordinates are derived from the current matched text, not device-specific presets.
         if(!stillMusic()||l.bounds.isEmpty()||l.bounds.centerX()<0||l.bounds.centerY()<0)return false;
-        android.util.DisplayMetrics metrics=new android.util.DisplayMetrics();wm.getDefaultDisplay().getRealMetrics(metrics);
+        android.util.DisplayMetrics metrics=screenMetrics();
         if(l.bounds.centerX()>=metrics.widthPixels||l.bounds.centerY()>=metrics.heightPixels)return false;
+        // Do not tap through the stop overlay.
+        if(overlay!=null){
+            int[] xy=new int[2];overlay.getLocationOnScreen(xy);
+            Rect controls=new Rect(xy[0],xy[1],xy[0]+overlay.getWidth(),xy[1]+overlay.getHeight());
+            if(controls.contains(l.bounds.centerX(),l.bounds.centerY()))return false;
+        }
         Path path=new Path();path.moveTo(l.bounds.centerX(),l.bounds.centerY());
         return dispatchGesture(new GestureDescription.Builder().addStroke(new GestureDescription.StrokeDescription(path,0,70)).build(),new GestureResultCallback(){@Override public void onCancelled(GestureDescription gesture){if(engine.active())stop("点击手势被系统取消，已暂停");}},handler);
     }
@@ -227,7 +339,13 @@ public final class ListenService extends AccessibilityService {
                     List<Label> labels=new ArrayList<>();
                     Rect excluded=new Rect();
                     if(overlay!=null){int[] position=new int[2];overlay.getLocationOnScreen(position);excluded.set(position[0],position[1],position[0]+overlay.getWidth(),position[1]+overlay.getHeight());}
-                    for(Text.TextBlock block:vision.getTextBlocks())for(Text.Line line:block.getLines())if(line.getBoundingBox()!=null&&!Rect.intersects(excluded,line.getBoundingBox()))labels.add(new Label(line.getText(),line.getBoundingBox(),true));
+                    for(Text.TextBlock block:vision.getTextBlocks())for(Text.Line line:block.getLines()){
+                        if(line.getBoundingBox()!=null&&!Rect.intersects(excluded,line.getBoundingBox()))labels.add(new Label(line.getText(),line.getBoundingBox(),true));
+                        // A whole OCR line can contain several horizontal navigation
+                        // tabs. Keep the individual word bounds as well.
+                        for(Text.Element element:line.getElements())if(element.getBoundingBox()!=null&&!Rect.intersects(excluded,element.getBoundingBox()))
+                            labels.add(new Label(element.getText(),element.getBoundingBox(),true));
+                    }
                     previousOcr=ocr;ocr=new OcrFrame(token,captured,labels);
                 }).addOnCompleteListener(task->{bitmap.recycle();ocrBusy=false;});}catch(RuntimeException e){bitmap.recycle();ocrBusy=false;}
             }

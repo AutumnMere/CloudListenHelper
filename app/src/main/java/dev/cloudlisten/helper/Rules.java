@@ -9,6 +9,10 @@ import java.util.regex.Pattern;
 final class Rules {
     static final String MUSIC = "com.netease.cloudmusic";
     static final String SELF = "dev.cloudlisten.helper";
+    static final String[] TAB = {"免费听","免费听，已选中","免费听，未选中","免费听，标签"};
+    static final String[] HOME = {"首页","首页，已选中","首页，未选中"};
+    static final String[] STRIP = {"音乐","播客","听书","发现","推荐"};
+    static final String[] LAUNCH_CONFIRM = {"允许打开","继续打开","打开应用","打开","允许跳转","确认打开","允许","确定","Open","Continue","Allow"};
     static final String[] ENTRY = {"看视频，点亮拼图", "看视频点亮拼图"};
     static final String[] JUMP = {"进入落地页查看详情", "点击跳转APP停留8秒", "点击跳转APP", "前往APP"};
     static final String[] CLOSE = {"关闭广告", "关闭", "×", "✕", "✖", "✗", "x"};
@@ -53,8 +57,48 @@ final class Rules {
     }
     static boolean adReward(String joined) { return any(joined,"奖励已获得","已获得奖励","奖励已发放","已获得权益","权益已到账","任务已完成","可关闭广告"); }
     static boolean adContext(String joined) { return dwellSeconds(joined)>0 || any(joined,"领取权益","观看视频","获得权益","广告","了解更多","奖励已获得","可关闭广告"); }
+    static boolean systemDialogHost(String p) {
+        if (p == null) return false;
+        switch (p) {
+            case "android": case "com.android.systemui": case "com.android.permissioncontroller":
+            case "com.google.android.permissioncontroller": case "com.android.packageinstaller":
+            case "com.google.android.packageinstaller": case "com.android.intentresolver":
+            case "com.vivo.permissionmanager": case "com.vivo.permissioncontroller":
+            case "com.iqoo.secure": case "com.miui.securitycenter":
+            case "com.miui.permcenter": case "com.lbe.security.miui":
+            case "com.coloros.safecenter": case "com.oplus.safecenter":
+            case "com.oplus.securitypermission": case "com.coloros.securitypermission":
+            case "com.huawei.systemmanager": case "com.hihonor.systemmanager":
+            case "com.samsung.android.permissioncontroller": return true;
+            default: return false;
+        }
+    }
+    static boolean sensitiveRequest(String joined) {
+        return any(joined,"通讯录","联系人","位置","定位","摄像头","相机","拍摄照片","拍照","麦克风","录制音频","录音",
+            "短信","通话记录","拨打电话","读取手机状态","设备标识","照片和视频","照片与视频","媒体文件","文件访问",
+            "访问文件","存储权限","所有文件","附近的设备","附近设备","蓝牙权限","身体传感器","健康数据","通知权限",
+            "发送通知","显示在其他应用上层","悬浮窗权限","无障碍权限","安装未知应用","安装应用","屏幕录制","录制屏幕",
+            "屏幕共享","设备管理","修改系统设置","忽略电池优化","支付","购买","付款","订阅",
+            "contacts","location","camera","microphone","record audio","photos and videos","phone calls","call logs","sms",
+            "nearby devices","notifications","storage","all files","screen recording","device admin","install unknown apps",
+            "accessibility","payment","purchase","subscribe");
+    }
+    static boolean launchPrompt(String pkg,String joined) {
+        if ((!MUSIC.equals(pkg) && !systemDialogHost(pkg)) || sensitiveRequest(joined)) return false;
+        return any(joined,"允许打开其他应用","允许打开第三方应用","允许打开外部应用","允许打开以下应用",
+            "是否打开其他应用","是否允许打开","是否允许跳转","是否跳转至","即将打开","即将跳转到",
+            "即将跳转至","即将启动其他应用","将要打开其他应用","即将离开网易云音乐",
+            "请求打开其他应用","想要打开","尝试打开其他应用","尝试启动其他应用",
+            "open another app","open external app","open in another app","wants to open");
+    }
+    static boolean permissionPrompt(String pkg,String joined) {
+        if (!systemDialogHost(pkg) && !MUSIC.equals(pkg)) return false;
+        if (launchPrompt(pkg,joined)) return false;
+        return sensitiveRequest(joined) && any(joined,"允许","拒绝","授权","权限","访问","allow","deny","permission","access")
+            || systemDialogHost(pkg) && any(joined,"仅在使用中允许","仅在使用该应用时允许","仅此次允许","不允许","while using the app","only this time","don't allow","不再询问");
+    }
     static boolean blockedPackage(String p) {
-        if (p == null || p.isEmpty() || p.equals(SELF) || p.equals("android")) return true;
+        if (p == null || p.isEmpty() || p.equals(SELF) || systemDialogHost(p)) return true;
         String s = p.toLowerCase(Locale.ROOT);
         return s.contains("systemui") || s.contains("launcher") || s.contains("permissioncontroller") || s.contains("packageinstaller") || s.contains("inputmethod") || s.equals("com.android.settings") || s.equals("com.android.intentresolver") || s.contains("securitycenter") || s.contains("keyguard");
     }

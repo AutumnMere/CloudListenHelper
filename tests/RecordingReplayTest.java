@@ -29,7 +29,7 @@ public final class RecordingReplayTest {
         step(e,0,PAGE,OPEN_AD);step(e,1,PAGE,NONE);step(e,2,PAGE,NONE);
         step(e,3,m("正在加载",false,false,false),NONE);
         step(e,4,AD,JUMP);step(e,5,AD,NONE);
-        for(int t=6;t<=21;t++)step(e,t,TAO,t==16?RETURN_MUSIC:NONE);
+        for(int t=6;t<=21;t++)step(e,t,TAO,(t==16||t==21)?RETURN_MUSIC:NONE);
         step(e,22,SYS,NONE);
         step(e,23,secondPopup?PROMPT:AD,CLOSE_AD);
         step(e,24,PAGE,NONE);

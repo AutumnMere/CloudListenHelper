@@ -25,8 +25,8 @@ public final class EngineTest {
         e=jump(8);eq(e.tick(ext(TAO),3000),NONE);eq(e.tick(page(),3500),STOP);eq(e.state,PAUSED);eq(e.pieces,0);
         e=jump(8);eq(e.tick(ext(TAO),3000),NONE);eq(e.tick(ext(SYS),3500),NONE);eq(e.tick(ext(TAO),4000),NONE);for(long t=4500;t<14000;t+=500)eq(e.tick(ext(TAO),t),NONE);eq(e.tick(ext(TAO),14000),RETURN_MUSIC);
         e=jump(8);eq(e.tick(ext(TAO),20000),NONE);eq(e.state,EXTERNAL); // long scheduling pause resets timer
-        e=jump(8);eq(e.tick(ext("com.other.app"),3000),STOP);eq(e.state,PAUSED);
-        e=start(8);eq(e.tick(ext(TAO),2000),STOP);eq(e.state,PAUSED);
+        e=jump(8);eq(e.tick(ext("com.other.app"),3000),NONE);eq(e.state,EXTERNAL);eq(e.tick(ext("com.other.app"),3500),NONE);
+        e=start(8);eq(e.tick(ext(TAO),2000),NONE);eq(e.tick(ext(TAO),4500),RETURN_MUSIC);eq(e.state,RETURN_AD);
         e=start(8);eq(e.tick(music("广告 正在播放 还剩15秒",false,false,false,true),2000),NONE);eq(e.tick(music("广告 奖励已获得 关闭",false,false,false,true),3000),CLOSE_AD);e.toast("com.other.app",REWARD,3500);eq(e.pieces,0);eq(e.tick(page(),4000),NONE);eq(e.tick(page(),20000),STOP);eq(e.pieces,0);
         e=start(1);e.toast(MUSIC,REWARD,3000);eq(e.tick(page(),3500),NONE);eq(e.state,NEXT);eq(e.tick(page(),6500),STOP);eq(e.rounds,1);
         e=start(8);eq(e.tick(music("免费听时长剩余 23小时59分 拼图得24小时免费听",false,false,false,false),3000),STOP);eq(e.state,DONE);
