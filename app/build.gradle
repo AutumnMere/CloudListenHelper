@@ -6,8 +6,8 @@ android {
         applicationId 'dev.cloudlisten.helper'
         minSdk 24
         targetSdk 35
-        versionCode 8
-        versionName '0.1.7'
+        versionCode 9
+        versionName '0.1.8-compat'
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
@@ -18,5 +18,4 @@ android {
     }
 }
 dependencies {
-    implementation 'com.google.mlkit:text-recognition-chinese:16.0.1'
 }

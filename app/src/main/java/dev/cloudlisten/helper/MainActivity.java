@@ -37,7 +37,7 @@ public final class MainActivity extends Activity {
         ScrollView sc=new ScrollView(this);sc.setFillViewport(true);sc.setBackgroundColor(PAPER);sc.setClipToPadding(false);
         content=new LinearLayout(this);content.setOrientation(LinearLayout.VERTICAL);content.setPadding(dp(22),dp(22),dp(22),dp(28));sc.addView(content,new ScrollView.LayoutParams(-1,-2));setContentView(sc);
         if(Build.VERSION.SDK_INT>=35)sc.setOnApplyWindowInsetsListener((v,insets)->{android.graphics.Insets i=insets.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout());v.setPadding(i.left,i.top,i.right,i.bottom);return insets;});
-        TextView eyebrow=text("CLOUD LISTEN  /  0.1.7",11,RED,true);content.addView(eyebrow);space(content,8);
+        TextView eyebrow=text("CLOUD LISTEN  /  0.1.8-compat",11,RED,true);content.addView(eyebrow);space(content,8);
         content.addView(text("云听助手",34,INK,true));space(content,5);content.addView(text("免费听 · 拼图 / 30分钟任务辅助",15,SECOND,false));space(content,24);
         LinearLayout hero=panel();content.addView(hero);hero.addView(text("本次目标",12,SECOND,false));space(hero,5);goalTitle=text("24 小时免费听",27,INK,true);hero.addView(goalTitle);space(hero,16);
         count=text("拼图 0 · 时长 0 分钟",18,RED,true);hero.addView(count);space(hero,5);runState=text("尚未启动",13,SECOND,false);hero.addView(runState);space(content,14);
@@ -56,16 +56,16 @@ public final class MainActivity extends Activity {
         options.addView(modeGroup);space(options,8);
         LinearLayout line=new LinearLayout(this);line.setGravity(Gravity.CENTER_VERTICAL);TextView limit=text("本次最多广告轮数",14,INK,false);line.addView(limit,new LinearLayout.LayoutParams(0,-2,1));limitValue=text("8 轮",14,RED,true);line.addView(limitValue);options.addView(line);
         rounds=new SeekBar(this);rounds.setMax(11);rounds.setProgress(7);options.addView(rounds,new LinearLayout.LayoutParams(-1,dp(46)));rounds.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){public void onStartTrackingTouch(SeekBar s){}public void onStopTrackingTouch(SeekBar s){}public void onProgressChanged(SeekBar s,int n,boolean u){limitValue.setText((n+1)+" 轮");}});
-        ocr=new CheckBox(this);ocr.setText("本地 OCR 补充识别（Android 11+）");ocr.setTextColor(INK);ocr.setTextSize(13);ocr.setChecked(Build.VERSION.SDK_INT>=30);ocr.setEnabled(Build.VERSION.SDK_INT>=30);options.addView(ocr);space(options,5);
-        options.addView(text("自动寻找免费听标签；跨应用打开确认自动处理。仅识别网易云页面及系统跳转弹窗，外部广告应用只检查包名。",12,SECOND,false));space(content,18);
+        ocr=new CheckBox(this);ocr.setText("兼容测试版：不申请截图能力，无 OCR");ocr.setTextColor(INK);ocr.setTextSize(13);ocr.setChecked(false);ocr.setEnabled(false);options.addView(ocr);space(options,5);
+        options.addView(text("精简权限测试：仅读取网易云当前窗口的控件，不截图、不枚举其他窗口、不代为确认跨应用授权。请先不开启任务，手动打开京东，返回后检查服务是否仍启用。",12,SECOND,false));space(content,18);
         android.content.SharedPreferences prefs=getSharedPreferences("settings",MODE_PRIVATE);
         int savedMode=prefs.getInt("mode",MODE_PUZZLE);
         modeGroup.check(savedMode==MODE_MINUTES||savedMode==MODE_AUTO?savedMode:MODE_PUZZLE);
         modeGroup.setOnCheckedChangeListener((group,id)->{prefs.edit().putInt("mode",id).apply();updateGoal();});
         updateGoal();
         rounds.setProgress(Math.max(0,Math.min(11,prefs.getInt("rounds",8)-1)));
-        ocr.setChecked(Build.VERSION.SDK_INT>=30&&prefs.getBoolean("ocr",true));
-        consent=new CheckBox(this);consent.setText("我同意在本机运行前台辅助、自动打开广告所需的外部应用。真实隐私权限仍由我本人决定。自动化可能违反活动规则。");consent.setTextSize(13);consent.setTextColor(INK);consent.setChecked(prefs.getBoolean("consent",false));content.addView(consent);space(content,14);
+        ocr.setChecked(false);
+        consent=new CheckBox(this);consent.setText("我同意在本机运行限定的前台辅助。外部应用的打开确认由我本人决定；系统限制时停止。自动化可能违反活动规则。");consent.setTextSize(13);consent.setTextColor(INK);consent.setChecked(prefs.getBoolean("consent",false));content.addView(consent);space(content,14);
         start=button("开始任务",true);content.addView(start);start.setOnClickListener(v->{
             ListenService s=ListenService.current();if(s!=null&&consent.isChecked()){
                 prefs.edit().putBoolean("consent",true).putInt("rounds",rounds.getProgress()+1).putBoolean("ocr",ocr.isChecked()).apply();
@@ -88,7 +88,7 @@ public final class MainActivity extends Activity {
         if(diagnosticState!=null&&t-lastDiagnosticRefresh>=1500){lastDiagnosticRefresh=t;diagnosticState.setText(AccessDiagnostics.latest(this));}
         runState.setText(available?s.status():"服务未连接，任务不会自行恢复");
         count.setText(available&&active?"拼图 "+s.confirmed()+" · 时长 "+s.earnedMinutes()+" 分钟 / "+s.attempts()+" 轮":
-            "上次 · 拼图 "+AccessDiagnostics.pieces(this)+" · 时长 "+AccessDiagnostics.minutes(this)+" 分钟 / "+AccessDiagnostics.rounds(this)+" 轮");for(int i=0;i<modeGroup.getChildCount();i++)modeGroup.getChildAt(i).setEnabled(!active);start.setEnabled(available&&configured!=0&&!active&&consent.isChecked());start.setAlpha(start.isEnabled()?1f:.45f);stop.setEnabled(active);stop.setAlpha(active?1f:.45f);rounds.setEnabled(!active);ocr.setEnabled(!active&&Build.VERSION.SDK_INT>=30);}
+            "上次 · 拼图 "+AccessDiagnostics.pieces(this)+" · 时长 "+AccessDiagnostics.minutes(this)+" 分钟 / "+AccessDiagnostics.rounds(this)+" 轮");for(int i=0;i<modeGroup.getChildCount();i++)modeGroup.getChildAt(i).setEnabled(!active);start.setEnabled(available&&configured!=0&&!active&&consent.isChecked());start.setAlpha(start.isEnabled()?1f:.45f);stop.setEnabled(active);stop.setAlpha(active?1f:.45f);rounds.setEnabled(!active);ocr.setEnabled(false);}
     private void addMode(String title,int id){android.widget.RadioButton b=new android.widget.RadioButton(this);b.setId(id);b.setText(title);b.setTextColor(INK);b.setTextSize(14);modeGroup.addView(b);}
     private Engine.Mode selectedMode(){int id=modeGroup.getCheckedRadioButtonId();return id==MODE_MINUTES?Engine.Mode.MINUTES:id==MODE_AUTO?Engine.Mode.AUTO:Engine.Mode.PUZZLE;}
     private void updateGoal(){goalTitle.setText(selectedMode()==Engine.Mode.MINUTES?"领时长（30+60分钟）":selectedMode()==Engine.Mode.AUTO?"拼图优先 · 自动切换":"24 小时免费听");}
