@@ -17,6 +17,7 @@ final class Rules {
         return any(joined,"默认推荐") && any(joined,"风格推荐","历史日推","根据你的音乐口味生成");
     }
     static final String[] LAUNCH_CONFIRM = {"允许打开","继续打开","打开应用","打开","允许跳转","确认打开","允许","确定","Open","Continue","Allow"};
+    static final String[] MINUTE_ENTRY = {"领30分钟","领取30分钟","领取30分钟免费听","领30分钟免费听"};
     static final String[] ENTRY = {"看视频，点亮拼图", "看视频点亮拼图"};
     static final String[] JUMP = {"进入落地页查看详情", "点击跳转APP停留8秒", "点击跳转APP", "前往APP"};
     static final String[] CLOSE = {"关闭广告", "关闭", "×", "✕", "✖", "✗", "x"};
@@ -49,6 +50,27 @@ final class Rules {
         return n >= 3 && n <= 120 ? n : 0;
     }
     static boolean puzzlePage(String joined) { return contains(joined,"免费听时长剩余") && contains(joined,"拼图得24小时免费听"); }
+    private static final Pattern REMAINING = Pattern.compile("免费听时长剩余[?？]?(?:(\\d{1,3})小时)?(?:(\\d{1,4})分(?:钟)?)?(?:(\\d{1,2})秒)?");
+    static int remainingSeconds(String text) {
+        Matcher m=REMAINING.matcher(norm(text));
+        if(!m.find()||(m.group(1)==null&&m.group(2)==null&&m.group(3)==null))return -1;
+        int h=m.group(1)==null?0:Integer.parseInt(m.group(1));
+        int min=m.group(2)==null?0:Integer.parseInt(m.group(2));
+        int sec=m.group(3)==null?0:Integer.parseInt(m.group(3));
+        if(sec>=60||(m.group(1)!=null&&min>=60))return -1;
+        return h*3600+min*60+sec;
+    }
+    static boolean puzzleDailyLimit(String s){
+        return any(s,"今日拼图次数已用完","今日拼图次数已达上限","今日已完成2次拼图","今日拼图已完成2次",
+            "拼图今日已达上限","今日拼图剩余0次","今日拼图已达上限");
+    }
+    static boolean minuteDailyLimit(String s){
+        return any(s,"30分钟领取次数已用完","30分钟免费听次数已达上限","今日30分钟领取已达上限",
+            "30分钟领取次数已达上限","今日领30分钟次数已用完");
+    }
+    static boolean freeListenPage(String s){
+        return contains(s,"免费听时长剩余")&&(contains(s,"拼图得24小时免费听")||any(s,MINUTE_ENTRY)||minuteDailyLimit(s));
+    }
     static boolean pieceReward(String joined) {
         // A negative or conditional phrase containing the same substring is not evidence of an award.
         if (any(joined,"未成功解锁拼图","没有成功解锁拼图","无法成功解锁拼图","不能成功解锁拼图","如果成功解锁拼图","若成功解锁拼图","成功解锁拼图后")) return false;

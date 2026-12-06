@@ -44,7 +44,7 @@ public final class ListenService extends AccessibilityService {
     private LinearLayout overlay;
     private TextView overlayStatus;
     private String status="等待启动";
-    private int confirmed, attempts;
+    private int confirmed, minuteClaims, attempts;
     private int observedWindowId=-1;
     private String observedPackage="";
     private int stripDirection;
@@ -54,6 +54,7 @@ public final class ListenService extends AccessibilityService {
     static ListenService current() { return connected; }
     String status() {return status;}
     int confirmed() {return confirmed;}
+    int minuteClaims() {return minuteClaims;}
     int attempts() {return attempts;}
     boolean running() {return engine.active();}
     private long now(){return SystemClock.elapsedRealtime();}
@@ -63,11 +64,11 @@ public final class ListenService extends AccessibilityService {
     @Override public void onInterrupt(){stop("系统中断了无障碍任务");}
     @Override public void onDestroy(){stop("服务已关闭");if(recognizer!=null){recognizer.close();recognizer=null;}if(connected==this)connected=null;super.onDestroy();}
 
-    boolean startRun(int max,boolean useOcr){
+    boolean startRun(int max,boolean useOcr,Engine.Mode mode){
         if(engine.active())return false;
         allowOcr=useOcr && Build.VERSION.SDK_INT>=30;
         if(allowOcr && recognizer==null){try{recognizer=TextRecognition.getClient(new ChineseTextRecognizerOptions.Builder().build());}catch(RuntimeException e){allowOcr=false;}}
-        engine=new Engine(max);generation++;ocr=null;previousOcr=null;confirmed=attempts=0;
+        engine=new Engine(max,mode);generation++;ocr=null;previousOcr=null;confirmed=minuteClaims=attempts=0;
         observedWindowId=-1;observedPackage="";stripDirection=0;lastNavigationGesture=0;
         engine.start(now());
         showOverlay();updateStatus();
@@ -77,7 +78,7 @@ public final class ListenService extends AccessibilityService {
     }
     void stop(String message){
         if(engine.active())engine.stop(now(),message);
-        status=message;confirmed=engine.pieces;attempts=engine.rounds;
+        status=message;confirmed=engine.pieces;minuteClaims=engine.minuteClaims;attempts=engine.rounds;
         generation++;ocr=null;previousOcr=null;handler.removeCallbacks(loop);hideOverlay();
     }
     @Override public void onAccessibilityEvent(AccessibilityEvent e){
@@ -150,11 +151,13 @@ public final class ListenService extends AccessibilityService {
         boolean confirm=prompt&&find(labels,Rules.LAUNCH_CONFIRM)!=null;
         boolean permission=Rules.permissionPrompt(pkg,treeText);
         boolean entry=find(screenLabels,Rules.ENTRY)!=null;
+        boolean minuteEntry=find(screenLabels,Rules.MINUTE_ENTRY)!=null;
+        int remaining=remainingTime(labels,frame);
         boolean tab=find(navTop,TAB)!=null;
         Engine.Screen screen=new Engine.Screen(pkg,text.toString(),
             tab,entry,find(screenLabels,Rules.JUMP)!=null,find(screenLabels,Rules.CLOSE)!=null,
             find(navBottom,Rules.HOME)!=null,strip!=null,confirm,permission||(prompt&&!confirm),
-            Rules.wrongDailyPage(joined),tab&&Rules.any(joined,"加载中","正在加载"));
+            Rules.wrongDailyPage(joined),tab&&Rules.any(joined,"加载中","正在加载"),minuteEntry,remaining);
         Engine.Action action=engine.tick(screen,time);
         boolean ok=true;
         switch(action){
@@ -164,6 +167,7 @@ public final class ListenService extends AccessibilityService {
             case NAV_BACK:ok=stillMusic()&&performGlobalAction(GLOBAL_ACTION_BACK);break;
             case CONFIRM_LAUNCH:ok=confirmOpenApp(pkg,windowId);break;
             case OPEN_AD:ok=click(root,screenLabels,Rules.ENTRY);break;
+            case OPEN_MINUTES:ok=click(root,screenLabels,Rules.MINUTE_ENTRY);break;
             case JUMP:ok=click(root,screenLabels,Rules.JUMP);break;
             case CLOSE_AD:ok=click(root,screenLabels,Rules.CLOSE);break;
             case BACK:ok=stillMusic()&&performGlobalAction(GLOBAL_ACTION_BACK);break;
@@ -177,16 +181,47 @@ public final class ListenService extends AccessibilityService {
     }
     private boolean needsOcr(Engine.Screen screen){
         switch(engine.state){
-            case NAVIGATE: return !screen.entry;
+            case NAVIGATE: return true;
             case LOAD_AD: return true;
             case RETURN_AD: return !screen.close||!Rules.adContext(screen.text);
             case WAIT_REWARD: case NEXT: return true;
             default:return false;
         }
     }
-    private void updateStatus(){status=engine.message;confirmed=engine.pieces;attempts=engine.rounds;
-        if(overlayStatus!=null)overlayStatus.setText("第 "+attempts+" 轮 · "+confirmed+" 块\n"+status);
+    private void updateStatus(){status=engine.message;confirmed=engine.pieces;minuteClaims=engine.minuteClaims;attempts=engine.rounds;
+        if(overlayStatus!=null)overlayStatus.setText("第 "+attempts+" 轮 · 拼图 "+confirmed+" · 30分 "+minuteClaims+"\n"+status);
         if(!engine.active()) {generation++;ocr=null;previousOcr=null;hideOverlay();}
+    }
+    private int remainingTime(List<Label> tree,OcrFrame frame){
+        int result=readTimer(tree);
+        if(result>=0)return result;
+        if(frame!=null&&frame.generation==generation&&now()-frame.timestamp<=1700)return readTimer(frame.labels);
+        return -1;
+    }
+    private int readTimer(List<Label> labels){
+        // First try the ordered node text, then reconstruct the timer using
+        // its heading and nearby number/unit labels. No fixed device pixels.
+        int direct=Rules.remainingSeconds(joined(labels));
+        if(direct>=0)return direct;
+        Label heading=find(labels,new String[]{"免费听时长剩余"});
+        if(heading==null)return -1;
+        android.util.DisplayMetrics m=screenMetrics();
+        List<Label> candidates=new ArrayList<>();
+        for(Label l:labels){
+            Rect b=l.bounds;String t=Rules.norm(l.text);
+            if(b.centerY()<=heading.bounds.centerY()||b.centerY()-heading.bounds.centerY()>m.heightPixels*.11
+                ||b.left<heading.bounds.left-m.widthPixels*.04||b.right>m.widthPixels*.72
+                ||!t.matches("[0-9小时分钟秒]+"))continue;
+            candidates.add(l);
+        }
+        candidates.sort((x,y)->Integer.compare(x.bounds.left,y.bounds.left));
+        StringBuilder timer=new StringBuilder("免费听时长剩余");
+        Rect last=null;
+        for(Label l:candidates){
+            if(last!=null&&Rect.intersects(last,l.bounds))continue;
+            timer.append(l.text);last=l.bounds;
+        }
+        return Rules.remainingSeconds(timer.toString());
     }
     private boolean launchMusic(){
         try{Intent i=getPackageManager().getLaunchIntentForPackage(Rules.MUSIC);if(i==null)return false;i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);startActivity(i);return true;}catch(RuntimeException e){return false;}
