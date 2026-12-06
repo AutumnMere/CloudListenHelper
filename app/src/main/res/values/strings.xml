@@ -1,0 +1,14 @@
+<resources>
+    <string name="app_name">云听助手</string>
+    <string name="service_name">云听助手 · 前台辅助</string>
+    <string name="service_description">经你手动启动后识别网易云音乐免费听页面、按真实广告任务要求操作。不会修改网易云、伪造奖励或点击其他应用内的购买、授权按钮。遇到不认识的界面会停止或请求手动处理。识别结果仅在本机使用。</string>
+    <style name="AppTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:statusBarColor">#F5F4F1</item>
+        <item name="android:navigationBarColor">#F5F4F1</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:colorAccent">#C72F3D</item>
+        <item name="android:windowBackground">#F5F4F1</item>
+    </style>
+</resources>

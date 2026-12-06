@@ -1,0 +1,65 @@
+package dev.cloudlisten.helper;
+
+import android.app.Activity;
+import android.content.Intent;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.Settings;
+import android.view.Gravity;
+import android.view.View;
+import android.view.WindowInsets;
+import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.SeekBar;
+import android.widget.TextView;
+
+public final class MainActivity extends Activity {
+    private static final int PAPER=0xfff5f4f1, INK=0xff242322, SECOND=0xff77716e, RED=0xffc72f3d, BORDER=0xffe5e1dd, WHITE=0xffffffff;
+    private final Handler handler=new Handler(Looper.getMainLooper());
+    private TextView serviceState, runState, count, limitValue;
+    private Button start, settings, stop;
+    private SeekBar rounds;
+    private CheckBox ocr, consent;
+    private LinearLayout content;
+    private final Runnable refresh=new Runnable(){public void run(){update();handler.postDelayed(this,450);}};
+    @Override public void onCreate(Bundle saved){super.onCreate(saved);getWindow().setStatusBarColor(PAPER);getWindow().setNavigationBarColor(PAPER);
+        if(Build.VERSION.SDK_INT>=26)getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+        ScrollView sc=new ScrollView(this);sc.setFillViewport(true);sc.setBackgroundColor(PAPER);sc.setClipToPadding(false);
+        content=new LinearLayout(this);content.setOrientation(LinearLayout.VERTICAL);content.setPadding(dp(22),dp(22),dp(22),dp(28));sc.addView(content,new ScrollView.LayoutParams(-1,-2));setContentView(sc);
+        if(Build.VERSION.SDK_INT>=35)sc.setOnApplyWindowInsetsListener((v,insets)->{android.graphics.Insets i=insets.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout());v.setPadding(i.left,i.top,i.right,i.bottom);return insets;});
+        TextView eyebrow=text("CLOUD LISTEN  /  0.1.1",11,RED,true);content.addView(eyebrow);space(content,8);
+        content.addView(text("云听助手",34,INK,true));space(content,5);content.addView(text("免费听 · 拼图任务前台辅助",15,SECOND,false));space(content,24);
+        LinearLayout hero=panel();content.addView(hero);hero.addView(text("本次目标",12,SECOND,false));space(hero,5);hero.addView(text("24 小时免费听",27,INK,true));space(hero,16);
+        count=text("0 块  /  0 轮",22,RED,true);hero.addView(count);space(hero,5);runState=text("尚未启动",13,SECOND,false);hero.addView(runState);space(content,14);
+        LinearLayout permission=panel();content.addView(permission);permission.addView(text("01  ·  服务权限",14,INK,true));space(permission,8);serviceState=text("等待检查",14,SECOND,false);permission.addView(serviceState);space(permission,12);
+        settings=button("打开无障碍设置",false);permission.addView(settings);settings.setOnClickListener(v->startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));space(content,14);
+        LinearLayout options=panel();content.addView(options);options.addView(text("02  ·  任务设置",14,INK,true));space(options,12);
+        LinearLayout line=new LinearLayout(this);line.setGravity(Gravity.CENTER_VERTICAL);TextView limit=text("本次最多广告轮数",14,INK,false);line.addView(limit,new LinearLayout.LayoutParams(0,-2,1));limitValue=text("8 轮",14,RED,true);line.addView(limitValue);options.addView(line);
+        rounds=new SeekBar(this);rounds.setMax(11);rounds.setProgress(7);options.addView(rounds,new LinearLayout.LayoutParams(-1,dp(46)));rounds.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){public void onStartTrackingTouch(SeekBar s){}public void onStopTrackingTouch(SeekBar s){}public void onProgressChanged(SeekBar s,int n,boolean u){limitValue.setText((n+1)+" 轮");}});
+        ocr=new CheckBox(this);ocr.setText("本地 OCR 补充识别（Android 11+）");ocr.setTextColor(INK);ocr.setTextSize(13);ocr.setChecked(Build.VERSION.SDK_INT>=30);ocr.setEnabled(Build.VERSION.SDK_INT>=30);options.addView(ocr);space(options,5);
+        options.addView(text("只在网易云前台读取界面；外部应用只检查包名，不读取其页面、不点击任何按钮。悬浮状态条可拖动。",12,SECOND,false));space(content,18);
+        consent=new CheckBox(this);consent.setText("我已了解：这是前台辅助，会执行真实广告任务；自动化可能违反活动规则，遇到异常应停止。仅在我允许的设备和账号使用。");consent.setTextSize(13);consent.setTextColor(INK);content.addView(consent);space(content,14);
+        start=button("启动拼图任务",true);content.addView(start);start.setOnClickListener(v->{ListenService s=ListenService.current();if(s!=null&&consent.isChecked())s.startRun(rounds.getProgress()+1,ocr.isChecked());update();});space(content,8);
+        stop=button("停止当前任务",false);content.addView(stop);stop.setOnClickListener(v->{ListenService s=ListenService.current();if(s!=null)s.stop("已手动停止");update();});
+        consent.setOnCheckedChangeListener((v,checked)->update());space(content,16);
+        content.addView(text("使用说明：先在无障碍设置启用服务，再手动启动任务。保持屏幕点亮；锁屏、无法识别的广告或奖励未确认时会暂停。Android 13+ 侧载安装可能需要在系统应用详情中允许受限设置（是否提供此选项由系统决定）。",12,SECOND,false));space(content,12);
+        content.addView(text("开发预览版 · 非网易云官方应用",11,SECOND,false));update();
+    }
+    @Override public void onResume(){super.onResume();handler.removeCallbacks(refresh);handler.post(refresh);}
+    @Override public void onPause(){handler.removeCallbacks(refresh);super.onPause();}
+    private void update(){if(start==null)return;ListenService s=ListenService.current();boolean available=s!=null, active=available&&s.running();serviceState.setText(available?"已连接，可以启动任务":"未连接，请启用云听助手无障碍服务");serviceState.setTextColor(available?0xff36734d:SECOND);
+        runState.setText(available?s.status():"尚未连接服务");count.setText(available?s.confirmed()+" 块  /  "+s.attempts()+" 轮":"0 块  /  0 轮");start.setEnabled(available&&!active&&consent.isChecked());start.setAlpha(start.isEnabled()?1f:.45f);stop.setEnabled(active);stop.setAlpha(active?1f:.45f);rounds.setEnabled(!active);ocr.setEnabled(!active&&Build.VERSION.SDK_INT>=30);}
+    private int dp(float v){return (int)(v*getResources().getDisplayMetrics().density+.5f);}
+    private TextView text(String value,float size,int color,boolean bold){TextView t=new TextView(this);t.setText(value);t.setTextSize(size);t.setTextColor(color);if(bold)t.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));t.setLineSpacing(dp(2),1f);return t;}
+    private GradientDrawable bg(int color,int radius,boolean border){GradientDrawable d=new GradientDrawable();d.setColor(color);d.setCornerRadius(dp(radius));if(border)d.setStroke(dp(1),BORDER);return d;}
+    private LinearLayout panel(){LinearLayout box=new LinearLayout(this);box.setOrientation(LinearLayout.VERTICAL);box.setPadding(dp(17),dp(17),dp(17),dp(17));box.setBackground(bg(WHITE,18,true));box.setLayoutParams(new LinearLayout.LayoutParams(-1,-2));return box;}
+    private Button button(String label,boolean primary){Button b=new Button(this);b.setText(label);b.setTextSize(15);b.setAllCaps(false);b.setTextColor(primary?Color.WHITE:INK);b.setBackground(bg(primary?RED:WHITE,14,!primary));b.setLayoutParams(new LinearLayout.LayoutParams(-1,dp(50)));return b;}
+    private void space(LinearLayout parent,int h){parent.addView(new View(this),new LinearLayout.LayoutParams(1,dp(h)));}
+}
