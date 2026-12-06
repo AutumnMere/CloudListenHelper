@@ -136,8 +136,12 @@ public final class ListenService extends AccessibilityService {
                 for(Label l:frame.labels)for(Label old:previousOcr.labels)if(Rules.norm(l.text).equals(Rules.norm(old.text))&&Rect.intersects(l.bounds,old.bounds)){screenLabels.add(l);break;}
             }
             for(Label l:frame.labels)text.append(l.text).append('\n');}
-        List<Label> navTop=navRegion(screenLabels,true), navBottom=navRegion(screenLabels,false);
-        Rect strip=findTabStrip(navTop);
+        android.util.DisplayMetrics metrics=screenMetrics();
+        List<NavGeometry.Token> tokens=navTokens(screenLabels);
+        NavGeometry.Row row=NavGeometry.top(tokens,metrics.widthPixels,metrics.heightPixels);
+        List<Label> navTop=row==null?new ArrayList<>():selectLabels(screenLabels,row.targets);
+        List<Label> navBottom=selectLabels(screenLabels,NavGeometry.home(tokens,metrics.widthPixels,metrics.heightPixels));
+        Rect strip=row==null?null:new Rect(row.left,row.y-row.tolerance,row.right,row.y+row.tolerance);
         String joined=Rules.norm(text.toString());
         // In-app confirmations must be backed by an actual accessibility button;
         // OCR-only '允许' is never clicked as authorization.
@@ -145,17 +149,19 @@ public final class ListenService extends AccessibilityService {
         boolean prompt=Rules.launchPrompt(pkg,treeText);
         boolean confirm=prompt&&find(labels,Rules.LAUNCH_CONFIRM)!=null;
         boolean permission=Rules.permissionPrompt(pkg,treeText);
-        boolean puzzle=Rules.puzzlePage(joined);
         boolean entry=find(screenLabels,Rules.ENTRY)!=null;
+        boolean tab=find(navTop,TAB)!=null;
         Engine.Screen screen=new Engine.Screen(pkg,text.toString(),
-            find(navTop,TAB)!=null,entry,find(screenLabels,Rules.JUMP)!=null,find(screenLabels,Rules.CLOSE)!=null,
-            find(navBottom,Rules.HOME)!=null,strip!=null,confirm,permission||(prompt&&!confirm));
+            tab,entry,find(screenLabels,Rules.JUMP)!=null,find(screenLabels,Rules.CLOSE)!=null,
+            find(navBottom,Rules.HOME)!=null,strip!=null,confirm,permission||(prompt&&!confirm),
+            Rules.wrongDailyPage(joined),tab&&Rules.any(joined,"加载中","正在加载"));
         Engine.Action action=engine.tick(screen,time);
         boolean ok=true;
         switch(action){
-            case OPEN_HOME:ok=click(root,navBottom,Rules.HOME);break;
+            case OPEN_HOME:ok=tapNavigation(find(navBottom,Rules.HOME),windowId);break;
             case REVEAL_TAB:ok=revealTabStrip(strip);break;
-            case OPEN_TAB:ok=click(root,navTop,TAB);break;
+            case OPEN_TAB:ok=tapNavigation(find(navTop,TAB),windowId);break;
+            case NAV_BACK:ok=stillMusic()&&performGlobalAction(GLOBAL_ACTION_BACK);break;
             case CONFIRM_LAUNCH:ok=confirmOpenApp(pkg,windowId);break;
             case OPEN_AD:ok=click(root,screenLabels,Rules.ENTRY);break;
             case JUMP:ok=click(root,screenLabels,Rules.JUMP);break;
@@ -208,45 +214,37 @@ public final class ListenService extends AccessibilityService {
         android.util.DisplayMetrics metrics=new android.util.DisplayMetrics();
         wm.getDefaultDisplay().getRealMetrics(metrics);return metrics;
     }
-    private List<Label> navRegion(List<Label> labels,boolean top){
-        android.util.DisplayMetrics m=screenMetrics();
-        List<Label> out=new ArrayList<>();
-        for(Label l:labels){
-            Rect b=l.bounds;
-            if(b.isEmpty()||b.centerX()<0||b.centerX()>=m.widthPixels)continue;
-            if(top?b.centerY()>0&&b.centerY()<=m.heightPixels*.32f:
-                    b.centerY()>=m.heightPixels*.67f&&b.centerY()<m.heightPixels)out.add(l);
-        }
+    private static List<NavGeometry.Token> navTokens(List<Label> labels){
+        List<NavGeometry.Token> out=new ArrayList<>();
+        for(Label l:labels)out.add(new NavGeometry.Token(l.text,l.bounds.left,l.bounds.top,l.bounds.right,l.bounds.bottom));
         return out;
     }
-    // Require two independently labeled, horizontally aligned top tabs.
-    // The swipe region is derived from observed labels, not a phone-model coordinate.
-    private Rect findTabStrip(List<Label> top){
-        android.util.DisplayMetrics m=screenMetrics();
-        for(Label first:top){
-            if(!Rules.exact(first.text,Rules.STRIP))continue;
-            for(Label second:top){
-                if(first==second||!Rules.exact(second.text,Rules.STRIP)||
-                   Rules.norm(first.text).equals(Rules.norm(second.text)))continue;
-                if(Math.abs(first.bounds.centerY()-second.bounds.centerY())>dp(22)||
-                   Math.abs(first.bounds.centerX()-second.bounds.centerX())<dp(34))continue;
-                Rect row=new Rect(first.bounds);row.union(second.bounds);
-                for(Label other:top)if(Rules.exact(other.text,Rules.STRIP)&&
-                    Math.abs(other.bounds.centerY()-first.bounds.centerY())<=dp(22))row.union(other.bounds);
-                if(row.width()>=m.widthPixels*.13f&&row.height()<=dp(75)){
-                    row.left=Math.max(dp(14),row.left-dp(18));row.right=Math.min(m.widthPixels-dp(14),row.right+dp(18));return row;
-                }
-            }
-        }
-        return null;
+    private static List<Label> selectLabels(List<Label> labels,List<Integer> indexes){
+        List<Label> out=new ArrayList<>();for(int i:indexes)out.add(labels.get(i));return out;
+    }
+    // Navigation deliberately uses the verified label's own center. A clickable
+    // ancestor may span a whole recommendation card or adjacent tab.
+    private boolean tapNavigation(Label label,int expectedWindow){
+        if(label==null||!stillMusic()||label.bounds.isEmpty())return false;
+        AccessibilityNodeInfo fresh=getRootInActiveWindow();
+        try{if(fresh==null||fresh.getWindowId()!=expectedWindow||!Rules.MUSIC.contentEquals(fresh.getPackageName()==null?"":fresh.getPackageName()))return false;}
+        finally{release(fresh);}
+        android.util.DisplayMetrics m=screenMetrics();int x=label.bounds.centerX(),y=label.bounds.centerY();
+        if(x<0||x>=m.widthPixels||y<0||y>=m.heightPixels)return false;
+        if(overlay!=null){int[] xy=new int[2];overlay.getLocationOnScreen(xy);
+            if(new Rect(xy[0],xy[1],xy[0]+overlay.getWidth(),xy[1]+overlay.getHeight()).contains(x,y))return false;}
+        Path path=new Path();path.moveTo(x,y);
+        return dispatchGesture(new GestureDescription.Builder().addStroke(new GestureDescription.StrokeDescription(path,0,65)).build(),
+            new GestureResultCallback(){@Override public void onCancelled(GestureDescription gesture){}},handler);
     }
     private boolean revealTabStrip(Rect row){
         if(row==null||!stillMusic()||now()-lastNavigationGesture<1700)return false;
         android.util.DisplayMetrics m=screenMetrics();
         float y=row.centerY(),left=Math.max(dp(20),row.left),right=Math.min(m.widthPixels-dp(20),row.right);
-        if(right-left<dp(65)||y<=0||y>m.heightPixels*.32f)return false;
-        boolean towardEnd=(stripDirection++%3)!=2;
-        Path path=new Path();path.moveTo(towardEnd?right:left,y);path.lineTo(towardEnd?left:right,y);
+        if(right-left<m.widthPixels*.15f||y<=0||y>m.heightPixels*.145f)return false;
+        // The recording confirms the free-listening tab is to the right.
+        // Never swipe cards or blindly reverse direction.
+        Path path=new Path();path.moveTo(right,y);path.lineTo(left,y);
         lastNavigationGesture=now();
         return dispatchGesture(new GestureDescription.Builder().addStroke(new GestureDescription.StrokeDescription(path,0,330)).build(),
                 new GestureResultCallback(){@Override public void onCancelled(GestureDescription gesture){}},handler);
@@ -343,8 +341,23 @@ public final class ListenService extends AccessibilityService {
                         if(line.getBoundingBox()!=null&&!Rect.intersects(excluded,line.getBoundingBox()))labels.add(new Label(line.getText(),line.getBoundingBox(),true));
                         // A whole OCR line can contain several horizontal navigation
                         // tabs. Keep the individual word bounds as well.
-                        for(Text.Element element:line.getElements())if(element.getBoundingBox()!=null&&!Rect.intersects(excluded,element.getBoundingBox()))
-                            labels.add(new Label(element.getText(),element.getBoundingBox(),true));
+                        List<Text.Element> elements=line.getElements();
+                        for(int i=0;i<elements.size();i++){
+                            Text.Element element=elements.get(i);Rect b=element.getBoundingBox();
+                            if(b==null||Rect.intersects(excluded,b))continue;
+                            labels.add(new Label(element.getText(),b,true));
+                            // Chinese OCR sometimes separates a single label into
+                            // adjacent characters. Merge only tightly spaced pieces
+                            // that spell an exact known navigation word.
+                            String word=element.getText();Rect combined=new Rect(b);
+                            for(int j=i+1;j<elements.size()&&j<i+5;j++){
+                                Text.Element next=elements.get(j);Rect q=next.getBoundingBox();
+                                if(q==null||Rect.intersects(excluded,q)||Math.abs(q.centerY()-combined.centerY())>Math.max(3,b.height()/3)
+                                        ||q.left-combined.right>Math.max(3,b.height()/2)||q.left<combined.left)break;
+                                word+=next.getText();combined.union(q);
+                                if(NavGeometry.knownNavWord(word))labels.add(new Label(word,combined,true));
+                            }
+                        }
                     }
                     previousOcr=ocr;ocr=new OcrFrame(token,captured,labels);
                 }).addOnCompleteListener(task->{bitmap.recycle();ocrBusy=false;});}catch(RuntimeException e){bitmap.recycle();ocrBusy=false;}

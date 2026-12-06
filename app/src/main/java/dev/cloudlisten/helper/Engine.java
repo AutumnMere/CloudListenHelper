@@ -3,17 +3,22 @@ package dev.cloudlisten.helper;
 /** Pure Java state machine; all timing uses monotonic milliseconds supplied by the caller. */
 final class Engine {
     enum State { IDLE, NAVIGATE, LOAD_AD, WAIT_JUMP, EXTERNAL, RETURN_AD, WAIT_REWARD, NEXT, DONE, PAUSED }
-    enum Action { NONE, OPEN_HOME, OPEN_TAB, REVEAL_TAB, OPEN_AD, JUMP, CONFIRM_LAUNCH, RETURN_MUSIC, CLOSE_AD, BACK, STOP }
+    enum Action { NONE, OPEN_HOME, OPEN_TAB, REVEAL_TAB, NAV_BACK, OPEN_AD, JUMP, CONFIRM_LAUNCH, RETURN_MUSIC, CLOSE_AD, BACK, STOP }
     static final class Screen {
         final String pkg, text;
-        final boolean tab, entry, jump, close, home, strip, launchConfirm, permissionPrompt;
+        final boolean tab, entry, jump, close, home, strip, launchConfirm, permissionPrompt, wrongDaily, navLoading;
         Screen(String pkg, String text, boolean tab, boolean entry, boolean jump, boolean close) {
             this(pkg,text,tab,entry,jump,close,false,false,false,false);
         }
         Screen(String pkg, String text, boolean tab, boolean entry, boolean jump, boolean close,
                boolean home, boolean strip, boolean launchConfirm, boolean permissionPrompt) {
+            this(pkg,text,tab,entry,jump,close,home,strip,launchConfirm,permissionPrompt,false,false);
+        }
+        Screen(String pkg,String text,boolean tab,boolean entry,boolean jump,boolean close,
+               boolean home,boolean strip,boolean launchConfirm,boolean permissionPrompt,boolean wrongDaily,boolean navLoading) {
             this.pkg=pkg==null?"":pkg; this.text=Rules.norm(text); this.tab=tab; this.entry=entry; this.jump=jump; this.close=close;
             this.home=home;this.strip=strip;this.launchConfirm=launchConfirm;this.permissionPrompt=permissionPrompt;
+            this.wrongDaily=wrongDaily;this.navLoading=navLoading;
         }
     }
     State state = State.IDLE;
@@ -23,7 +28,7 @@ final class Engine {
     private long begun, entered, externalSince, rewardAt, lastClose;
     private boolean reward, usedBack, closeIssued, externalQualified;
     private long navActionAt, confirmAt, permissionSince, unknownExternalSince, retryAt;
-    private int tabAttempts, homeAttempts, revealAttempts, confirms, packageChanges, returnAttempts;
+    private int tabAttempts, homeAttempts, revealAttempts, navBackAttempts, confirms, packageChanges, returnAttempts;
     private boolean launchPromptActive;
     private String externalPackage = "";
     private long lastTick;
@@ -31,7 +36,7 @@ final class Engine {
     void start(long now) {
         begun=now; pieces=rounds=dwell=0; lastTick=now; reward=false;
         navActionAt=confirmAt=permissionSince=unknownExternalSince=retryAt=0;
-        tabAttempts=homeAttempts=revealAttempts=confirms=packageChanges=returnAttempts=0;
+        tabAttempts=homeAttempts=revealAttempts=navBackAttempts=confirms=packageChanges=returnAttempts=0;
         launchPromptActive=false;go(State.NAVIGATE,now,"自动进入网易云免费听页面");
     }
     boolean active() { return state != State.IDLE && state != State.DONE && state != State.PAUSED; }
@@ -92,18 +97,25 @@ final class Engine {
                     return Action.NONE;
                 }
                 if (puzzle && s.entry) return launch(now);
-                if (now-entered>55_000) return halt(now,"自动寻找免费听入口超时，请检查网易云版本或活动是否开放");
+                if (now-entered>70_000) return halt(now,"自动寻找免费听入口超时，请检查网易云版本或活动是否开放");
+                // A selected tab may still be loading its content. Never navigate away
+                // from the puzzle page while waiting for its action button.
+                if (puzzle || s.navLoading) {message="等待免费听页面及拼图按钮加载";return Action.NONE;}
                 if (navActionAt!=0 && now-navActionAt<3500) return Action.NONE;
+                if (s.wrongDaily) {
+                    if (navBackAttempts>=2) return halt(now,"多次误入每日推荐，已停止避免循环");
+                    navBackAttempts++;navActionAt=now;message="识别到每日推荐详情，返回后重新寻找导航栏";return Action.NAV_BACK;
+                }
                 if (s.tab && tabAttempts<3) {
-                    tabAttempts++;navActionAt=now;message="打开顶部免费听标签";return Action.OPEN_TAB;
+                    tabAttempts++;navActionAt=now;message="点击经相邻标签验证的免费听入口";return Action.OPEN_TAB;
                 }
-                if (!s.tab && s.strip && revealAttempts<3) {
-                    revealAttempts++;navActionAt=now;message="在首页顶部标签栏寻找免费听";return Action.REVEAL_TAB;
+                if (!s.tab && s.strip && revealAttempts<4) {
+                    revealAttempts++;navActionAt=now;message="仅向左滑动已确认的顶部标签栏";return Action.REVEAL_TAB;
                 }
-                if (s.home && homeAttempts<2) {
+                if (!s.strip && !s.tab && s.home && homeAttempts<2) {
                     homeAttempts++;navActionAt=now;message="先回到网易云首页";return Action.OPEN_HOME;
                 }
-                return Action.NONE;
+                message="等待识别可靠的首页导航栏";return Action.NONE;
             case LOAD_AD:
                 if (!music) {
                     if (Rules.blockedPackage(s.pkg)) return Action.NONE;
@@ -197,7 +209,7 @@ final class Engine {
     }
     void actionFailed(Action action,long now) {
         if (!active()) return;
-        if (action==Action.OPEN_HOME || action==Action.OPEN_TAB || action==Action.REVEAL_TAB || action==Action.RETURN_MUSIC) {
+        if (action==Action.OPEN_HOME || action==Action.OPEN_TAB || action==Action.REVEAL_TAB || action==Action.NAV_BACK || action==Action.RETURN_MUSIC) {
             message="操作尚未成功，等待界面更新后重试";return;
         }
         stop(now,"无法安全执行 "+action+"，请手动处理后重新启动");

@@ -11,7 +11,11 @@ final class Rules {
     static final String SELF = "dev.cloudlisten.helper";
     static final String[] TAB = {"免费听","免费听，已选中","免费听，未选中","免费听，标签"};
     static final String[] HOME = {"首页","首页，已选中","首页，未选中"};
-    static final String[] STRIP = {"音乐","播客","听书","发现","推荐"};
+    static final String[] STRIP = {"心动","推荐","音乐","梵克雅宝","播客","听书","发现"};
+    static final String[] HOME_PEERS = {"搜索","笔记","我的"};
+    static boolean wrongDailyPage(String joined) {
+        return any(joined,"默认推荐") && any(joined,"风格推荐","历史日推","根据你的音乐口味生成");
+    }
     static final String[] LAUNCH_CONFIRM = {"允许打开","继续打开","打开应用","打开","允许跳转","确认打开","允许","确定","Open","Continue","Allow"};
     static final String[] ENTRY = {"看视频，点亮拼图", "看视频点亮拼图"};
     static final String[] JUMP = {"进入落地页查看详情", "点击跳转APP停留8秒", "点击跳转APP", "前往APP"};
@@ -44,7 +48,7 @@ final class Rules {
         int n = Integer.parseInt(m.group(1) != null ? m.group(1) : m.group(2));
         return n >= 3 && n <= 120 ? n : 0;
     }
-    static boolean puzzlePage(String joined) { return any(joined,"拼图得24小时免费听","免费听时长剩余") && any(joined,"点亮拼图","拼图得24小时免费听"); }
+    static boolean puzzlePage(String joined) { return contains(joined,"免费听时长剩余") && contains(joined,"拼图得24小时免费听"); }
     static boolean pieceReward(String joined) {
         // A negative or conditional phrase containing the same substring is not evidence of an award.
         if (any(joined,"未成功解锁拼图","没有成功解锁拼图","无法成功解锁拼图","不能成功解锁拼图","如果成功解锁拼图","若成功解锁拼图","成功解锁拼图后")) return false;
