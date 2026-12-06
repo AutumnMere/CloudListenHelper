@@ -44,6 +44,7 @@ final class Engine {
     private long roundStart,candidateAt,upgradeDismissAt;
     private int minuteStage,groupConfirmed,expectedStage;
     private boolean upgradeDismissed;
+    private int upgradeAttempts;
     private long begun, entered, externalSince, rewardAt, lastClose;
     private boolean reward, usedBack, closeIssued, externalQualified;
     private long navActionAt, confirmAt, permissionSince, unknownExternalSince, retryAt;
@@ -55,7 +56,7 @@ final class Engine {
     Engine(int maxRounds,Mode mode) {this.maxRounds=Math.max(1,Math.min(12,maxRounds));this.mode=mode==null?Mode.PUZZLE:mode;}
     void start(long now) {
         begun=now; pieces=minuteClaims=earnedMinutes=rounds=dwell=0; lastTick=now; reward=false;
-        kind=mode==Mode.MINUTES?Mode.MINUTES:Mode.PUZZLE;baseline=candidateValue=-1;candidateAt=roundStart=0;minuteStage=groupConfirmed=expectedStage=0;upgradeDismissed=false;upgradeDismissAt=0;
+        kind=mode==Mode.MINUTES?Mode.MINUTES:Mode.PUZZLE;baseline=candidateValue=-1;candidateAt=roundStart=0;minuteStage=groupConfirmed=expectedStage=0;upgradeDismissed=false;upgradeDismissAt=0;upgradeAttempts=0;
         navActionAt=confirmAt=permissionSince=unknownExternalSince=retryAt=0;
         tabAttempts=homeAttempts=revealAttempts=navBackAttempts=confirms=packageChanges=returnAttempts=0;
         launchPromptActive=false;go(State.NAVIGATE,now,"自动进入网易云免费听页面");
@@ -94,7 +95,10 @@ final class Engine {
         // from its +30 card to the +60 card after the user-started ad.
         int evidence=-1;
         if(minuteStage==30&&panel&&s.cardAmount==60)evidence=-60;
-        if(!panel&&Rules.freeListenPage(s.text)&&s.remaining>=0){
+        // A visible, explicit 60-minute receipt from NetEase is evidence
+        // even if the modal covers the underlying balance or the timer is stale.
+        if(minuteStage==60&&Rules.minuteUpgradePopup(s.text))evidence=-600;
+        if(evidence==-1&&!panel&&Rules.freeListenPage(s.text)&&s.remaining>=0){
             int total=groupConfirmed+minuteStage;
             long elapsed=Math.max(0,(now-roundStart)/1000);
             long expected=baseline+total*60L;
@@ -147,13 +151,18 @@ final class Engine {
         }
         if (s.launchConfirm) {
             externalSince=0;
-            if (state!=State.LOAD_AD && state!=State.WAIT_JUMP && state!=State.EXTERNAL) {
+            boolean recovering=(state==State.RETURN_AD||state==State.WAIT_REWARD)&&!reward&&dwell>0;
+            if (state!=State.LOAD_AD && state!=State.WAIT_JUMP && state!=State.EXTERNAL && !recovering) {
                 return halt(now,"当前不是已启动的广告跳转任务，请手动确认打开应用");
+            }
+            if(recovering||state==State.EXTERNAL){
+                externalQualified=false;externalPackage="";externalSince=0;
+                go(State.WAIT_JUMP,now,"识别到迟到的跨应用打开确认，重新等待真实跳转");
             }
             launchPromptActive=true;
             if (confirmAt!=0 && now-confirmAt<2500) return Action.NONE;
             if (confirms>=3) return halt(now,"打开应用的确认弹窗重复出现，已暂停");
-            confirms++;confirmAt=now;message="确认打开其他应用（不授予系统权限）";
+            confirms++;confirmAt=now;message="确认仅本次打开其他应用（不授予系统权限）";
             return Action.CONFIRM_LAUNCH;
         }
         if (launchPromptActive) {launchPromptActive=false;externalSince=0;}
@@ -161,11 +170,12 @@ final class Engine {
         observeMinutes(s,now);
         if(kind==Mode.MINUTES&&music&&reward&&rewardPhase()){
             if(upgrade){
-                if(!upgradeDismissed){
-                    upgradeDismissed=true;upgradeDismissAt=now;message="60分钟已到账，关闭可选90分钟升级活动";
+                if(upgradeAttempts>=3&&now-upgradeDismissAt>=3500)return halt(now,"升级活动弹窗未关闭，请手动关闭");
+                if(upgradeAttempts==0||now-upgradeDismissAt>=3500){
+                    upgradeDismissed=true;upgradeDismissAt=now;upgradeAttempts++;
+                    message="60分钟已到账，关闭可选90分钟升级活动";
                     return Action.DISMISS_MINUTE_UPGRADE;
                 }
-                if(now-upgradeDismissAt>12000)return halt(now,"升级活动弹窗未关闭，请手动关闭");
                 return Action.NONE;
             }
             if(panel&&minuteStage==30&&s.cardAmount==60){
@@ -192,7 +202,13 @@ final class Engine {
                     if (now-entered>15_000) return halt(now,"未进入网易云音乐，请手动打开");
                     return Action.NONE;
                 }
-                if (upgrade){message="请先关闭已存在的额外奖励活动";return Action.NONE;}
+                if (upgrade){
+                    if(upgradeAttempts>=3&&now-upgradeDismissAt>=3500)return halt(now,"已有奖励弹窗未关闭，请手动处理");
+                    if(upgradeAttempts==0||now-upgradeDismissAt>=3500){
+                        upgradeAttempts++;upgradeDismissAt=now;message="关闭已有奖励弹窗";return Action.DISMISS_MINUTE_UPGRADE;
+                    }
+                    return Action.NONE;
+                }
                 if (panel && (mode==Mode.MINUTES||mode==Mode.AUTO)) {
                     if(navActionAt==0||now-navActionAt>=3500){
                         if(navBackAttempts>=2)return halt(now,"无法从已有30分钟面板返回首页读取时长");
@@ -321,7 +337,7 @@ final class Engine {
     private Action launch(long now,Screen s) {
         if (rounds>=maxRounds) return halt(now,"达到本次次数上限");
         kind=choose(s);resetAd();baseline=kind==Mode.MINUTES?s.remaining:-1;roundStart=now;
-        minuteStage=groupConfirmed=expectedStage=0;upgradeDismissed=false;upgradeDismissAt=0;
+        minuteStage=groupConfirmed=expectedStage=0;upgradeDismissed=false;upgradeDismissAt=0;upgradeAttempts=0;
         if(kind==Mode.MINUTES){
             go(State.MINUTE_PANEL,now,"打开独立领时长面板，读取本组广告");
             return Action.OPEN_MINUTES;
@@ -331,7 +347,7 @@ final class Engine {
     }
     void actionFailed(Action action,long now) {
         if (!active()) return;
-        if (action==Action.OPEN_HOME || action==Action.OPEN_TAB || action==Action.REVEAL_TAB || action==Action.NAV_BACK || action==Action.RETURN_MUSIC) {
+        if (action==Action.OPEN_HOME || action==Action.OPEN_TAB || action==Action.REVEAL_TAB || action==Action.NAV_BACK || action==Action.RETURN_MUSIC || action==Action.DISMISS_MINUTE_UPGRADE || action==Action.CONFIRM_LAUNCH) {
             message="操作尚未成功，等待界面更新后重试";return;
         }
         stop(now,"无法安全执行 "+action+"，请手动处理后重新启动");

@@ -36,7 +36,7 @@ public final class MainActivity extends Activity {
         ScrollView sc=new ScrollView(this);sc.setFillViewport(true);sc.setBackgroundColor(PAPER);sc.setClipToPadding(false);
         content=new LinearLayout(this);content.setOrientation(LinearLayout.VERTICAL);content.setPadding(dp(22),dp(22),dp(22),dp(28));sc.addView(content,new ScrollView.LayoutParams(-1,-2));setContentView(sc);
         if(Build.VERSION.SDK_INT>=35)sc.setOnApplyWindowInsetsListener((v,insets)->{android.graphics.Insets i=insets.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout());v.setPadding(i.left,i.top,i.right,i.bottom);return insets;});
-        TextView eyebrow=text("CLOUD LISTEN  /  0.1.5",11,RED,true);content.addView(eyebrow);space(content,8);
+        TextView eyebrow=text("CLOUD LISTEN  /  0.1.6",11,RED,true);content.addView(eyebrow);space(content,8);
         content.addView(text("云听助手",34,INK,true));space(content,5);content.addView(text("免费听 · 拼图 / 30分钟任务辅助",15,SECOND,false));space(content,24);
         LinearLayout hero=panel();content.addView(hero);hero.addView(text("本次目标",12,SECOND,false));space(hero,5);goalTitle=text("24 小时免费听",27,INK,true);hero.addView(goalTitle);space(hero,16);
         count=text("拼图 0 · 时长 0 分钟",18,RED,true);hero.addView(count);space(hero,5);runState=text("尚未启动",13,SECOND,false);hero.addView(runState);space(content,14);

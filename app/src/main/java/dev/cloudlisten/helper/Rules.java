@@ -16,7 +16,8 @@ final class Rules {
     static boolean wrongDailyPage(String joined) {
         return any(joined,"默认推荐") && any(joined,"风格推荐","历史日推","根据你的音乐口味生成");
     }
-    static final String[] LAUNCH_CONFIRM = {"允许打开","继续打开","打开应用","打开","允许跳转","确认打开","允许","确定","Open","Continue","Allow"};
+    static final String[] OPEN_ONCE = {"仅打开一次","只打开一次","仅本次打开","仅此次打开","打开一次","Just once","Open once","Only this time"};
+    static final String[] LAUNCH_CONFIRM = {"仅打开一次","只打开一次","仅本次打开","仅此次打开","打开一次","Just once","Open once","Only this time","允许打开","继续打开","打开应用","打开","允许跳转","确认打开","允许","确定","Open","Continue","Allow"};
     static final String[] MINUTE_ENTRY = {"领30分钟","领取30分钟","领取30分钟免费听","领30分钟免费听"};
     static final String[] ENTRY = {"看视频，点亮拼图", "看视频点亮拼图"};
     static final String[] JUMP = {"进入落地页查看详情", "点击跳转APP停留8秒", "点击跳转APP", "前往APP"};
@@ -81,7 +82,7 @@ final class Rules {
     }
     static boolean minuteUpgradePopup(String text){
         String s=norm(text);
-        return any(s,"恭喜获得60分钟免费听","恭喜获得60分免费听")&&contains(s,"已到账")&&any(s,"升级90分钟免费听","看视频得更多");
+        return any(s,"恭喜获得60分钟免费听","恭喜获得60分免费听")&&any(s,"升级90分钟免费听","看视频得更多");
     }
     static boolean puzzleDailyLimit(String s){
         return any(s,"今日拼图次数已用完","今日拼图次数已达上限","今日已完成2次拼图","今日拼图已完成2次",
@@ -112,7 +113,7 @@ final class Rules {
             case "android": case "com.android.systemui": case "com.android.permissioncontroller":
             case "com.google.android.permissioncontroller": case "com.android.packageinstaller":
             case "com.google.android.packageinstaller": case "com.android.intentresolver":
-            case "com.vivo.permissionmanager": case "com.vivo.permissioncontroller":
+            case "com.vivo.permissionmanager": case "com.vivo.permissioncontroller": case "com.vivo.abe": case "com.vivo.appmanager": case "com.vivo.safecenter":
             case "com.iqoo.secure": case "com.miui.securitycenter":
             case "com.miui.permcenter": case "com.lbe.security.miui":
             case "com.coloros.safecenter": case "com.oplus.safecenter":
@@ -132,8 +133,22 @@ final class Rules {
             "nearby devices","notifications","storage","all files","screen recording","device admin","install unknown apps",
             "accessibility","payment","purchase","subscribe");
     }
+    // Only recognize the explicit cross-app launch confirmation, not an
+    // Android runtime permission. The user chose to open the ad application,
+    // never to grant a persistent privilege.
+    static boolean openOncePrompt(String text){
+        String s=norm(text);
+        return contains(s,"网易云音乐")&&any(s,"想要打开","请求打开","即将打开","是否允许打开")
+            &&any(s,OPEN_ONCE)&&any(s,"始终打开","总是打开","Always open")&&any(s,"取消","Cancel")
+            &&!sensitiveRequest(s);
+    }
     static boolean launchPrompt(String pkg,String joined) {
-        if ((!MUSIC.equals(pkg) && !systemDialogHost(pkg)) || sensitiveRequest(joined)) return false;
+        return launchPrompt(pkg,joined,systemDialogHost(pkg));
+    }
+    static boolean launchPrompt(String pkg,String joined,boolean trustedSystem) {
+        if ((!MUSIC.equals(pkg) && !systemDialogHost(pkg) && !trustedSystem) || sensitiveRequest(joined)) return false;
+        if(openOncePrompt(joined))return true;
+        if(!MUSIC.equals(pkg)&&!systemDialogHost(pkg))return false;
         return any(joined,"允许打开其他应用","允许打开第三方应用","允许打开外部应用","允许打开以下应用",
             "是否打开其他应用","是否允许打开","是否允许跳转","是否跳转至","即将打开","即将跳转到",
             "即将跳转至","即将启动其他应用","将要打开其他应用","即将离开网易云音乐",
@@ -141,10 +156,13 @@ final class Rules {
             "open another app","open external app","open in another app","wants to open");
     }
     static boolean permissionPrompt(String pkg,String joined) {
-        if (!systemDialogHost(pkg) && !MUSIC.equals(pkg)) return false;
-        if (launchPrompt(pkg,joined)) return false;
+        return permissionPrompt(pkg,joined,systemDialogHost(pkg));
+    }
+    static boolean permissionPrompt(String pkg,String joined,boolean trustedSystem) {
+        if (!systemDialogHost(pkg) && !MUSIC.equals(pkg) && !trustedSystem) return false;
+        if (launchPrompt(pkg,joined,trustedSystem)) return false;
         return sensitiveRequest(joined) && any(joined,"允许","拒绝","授权","权限","访问","allow","deny","permission","access")
-            || systemDialogHost(pkg) && any(joined,"仅在使用中允许","仅在使用该应用时允许","仅此次允许","不允许","while using the app","only this time","don't allow","不再询问");
+            || (systemDialogHost(pkg)||trustedSystem) && any(joined,"仅在使用中允许","仅在使用该应用时允许","仅此次允许","不允许","while using the app","only this time","don't allow","不再询问");
     }
     static boolean blockedPackage(String p) {
         if (p == null || p.isEmpty() || p.equals(SELF) || systemDialogHost(p)) return true;

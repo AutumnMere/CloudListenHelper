@@ -21,6 +21,8 @@ import android.view.Gravity;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
+import android.content.pm.ApplicationInfo;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -100,25 +102,28 @@ public final class ListenService extends AccessibilityService {
         PowerManager pm=(PowerManager)getSystemService(POWER_SERVICE);
         KeyguardManager km=(KeyguardManager)getSystemService(KEYGUARD_SERVICE);
         if((pm!=null&&!pm.isInteractive())||(km!=null&&km.isKeyguardLocked())){stop("屏幕关闭或锁定，任务已停止");return;}
-        AccessibilityNodeInfo root=getRootInActiveWindow();
+        AccessibilityNodeInfo root=taskRoot();
         String pkg=root==null||root.getPackageName()==null?"":root.getPackageName().toString();
         long time=now();
         int windowId=root==null?-1:root.getWindowId();
         if(windowId!=observedWindowId||!pkg.equals(observedPackage)){
             observedWindowId=windowId;observedPackage=pkg;generation++;ocr=null;previousOcr=null;
         }
+        boolean trusted=trustedDialogHost(pkg);
         if(!Rules.MUSIC.equals(pkg)){
             ocr=null;previousOcr=null;
             // Inspect only known system UI surfaces. No external app screenshots,
             // no external app content collection, and no generic permission grants.
             List<Label> dialogLabels=new ArrayList<>();
-            if(root!=null&&Rules.systemDialogHost(pkg))collect(root,dialogLabels,new int[]{0},0);
+            if(root!=null&&trusted)collect(root,dialogLabels,new int[]{0},0);
             String joined=joined(dialogLabels);
-            boolean permission=Rules.permissionPrompt(pkg,joined);
-            boolean prompt=Rules.launchPrompt(pkg,joined);
-            boolean confirm=prompt&&find(dialogLabels,Rules.LAUNCH_CONFIRM)!=null;
+            boolean permission=Rules.permissionPrompt(pkg,joined,trusted);
+            boolean prompt=Rules.launchPrompt(pkg,joined,trusted);
+            boolean confirm=prompt&&launchButton(dialogLabels,joined)!=null;
             // A recognized but inaccessible dialog must pause instead of counting dwell.
-            Engine.Screen screen=new Engine.Screen(pkg,"",false,false,false,false,false,false,
+            // A privileged OEM dialog is never an advertising landing app.
+            String enginePkg=trusted&&!Rules.systemDialogHost(pkg)&&(prompt||permission)?"android":pkg;
+            Engine.Screen screen=new Engine.Screen(enginePkg,"",false,false,false,false,false,false,
                     confirm,permission||(prompt&&!confirm));
             Engine.Action action=engine.tick(screen,time);
             boolean ok=true;
@@ -149,7 +154,7 @@ public final class ListenService extends AccessibilityService {
         // OCR-only '允许' is never clicked as authorization.
         String treeText=joined(labels);
         boolean prompt=Rules.launchPrompt(pkg,treeText);
-        boolean confirm=prompt&&find(labels,Rules.LAUNCH_CONFIRM)!=null;
+        boolean confirm=prompt&&launchButton(labels,treeText)!=null;
         boolean permission=Rules.permissionPrompt(pkg,treeText);
         boolean entry=find(screenLabels,Rules.ENTRY)!=null;
         boolean minuteEntry=find(screenLabels,Rules.MINUTE_ENTRY)!=null;
@@ -173,7 +178,8 @@ public final class ListenService extends AccessibilityService {
             case OPEN_MINUTES:ok=click(root,screenLabels,Rules.MINUTE_ENTRY);break;
             case OPEN_MINUTE_CARD:ok=minuteCard.button>=0&&Rules.minutePanel(joined)&&tapNavigation(screenLabels.get(minuteCard.button),windowId);break;
             case DISMISS_MINUTE_UPGRADE:
-                // The optional upsell is not part of the requested two-ad group.
+                // Prefer the close glyph beside the receipt title. The lower
+                // ad overlay's separate close button must never be chosen.
                 ok=Rules.minuteUpgradePopup(joined)&&stillMusic()&&(upgradeClose>=0?
                     tapNavigation(screenLabels.get(upgradeClose),windowId):performGlobalAction(GLOBAL_ACTION_BACK));break;
             case JUMP:ok=click(root,screenLabels,Rules.JUMP);break;
@@ -192,7 +198,7 @@ public final class ListenService extends AccessibilityService {
             case NAVIGATE: case MINUTE_PANEL: return true;
             case LOAD_AD: return true;
             case RETURN_AD: return true;
-            case WAIT_REWARD: case NEXT: return true;
+            case WAIT_REWARD: case NEXT: case WAIT_JUMP: return true;
             default:return false;
         }
     }
@@ -238,19 +244,67 @@ public final class ListenService extends AccessibilityService {
     private static String joined(List<Label> labels){
         StringBuilder b=new StringBuilder();for(Label l:labels)b.append(l.text).append('\n');return Rules.norm(b.toString());
     }
-    // A launch action is permitted only if the freshly read, same active window
-    // explicitly asks to open another app. No coordinates/gestures for system dialogs.
+    private boolean trustedDialogHost(String pkg){
+        if(Rules.systemDialogHost(pkg))return true;
+        if(pkg==null||pkg.isEmpty()||Rules.MUSIC.equals(pkg)||Rules.SELF.equals(pkg))return false;
+        // OEM permission controllers can have different package names. Trust
+        // system-installed code only, and require the exact launch dialog below.
+        try{
+            ApplicationInfo info=getPackageManager().getApplicationInfo(pkg,0);
+            return (info.flags&(ApplicationInfo.FLAG_SYSTEM|ApplicationInfo.FLAG_UPDATED_SYSTEM_APP))!=0;
+        }catch(Exception ignored){return false;}
+    }
+    private AccessibilityNodeInfo taskRoot(){
+        AccessibilityNodeInfo active=getRootInActiveWindow();
+        // Some OEMs report the underlying app as the active window during an
+        // app-launch dialog. Inspect only active/focused system or music windows.
+        List<AccessibilityWindowInfo> windows=getWindows();
+        if(windows==null)return active;
+        try{
+            for(AccessibilityWindowInfo w:windows){
+                if(w==null||(!w.isActive()&&!w.isFocused()))continue;
+                AccessibilityNodeInfo n=w.getRoot();
+                if(n==null)continue;
+                String pkg=n.getPackageName()==null?"":n.getPackageName().toString();
+                boolean trusted=trustedDialogHost(pkg);
+                if(!trusted&&!Rules.MUSIC.equals(pkg)){release(n);continue;}
+                List<Label> labels=new ArrayList<>();collect(n,labels,new int[]{0},0);
+                String text=joined(labels);
+                if(Rules.launchPrompt(pkg,text,trusted)||Rules.permissionPrompt(pkg,text,trusted)){
+                    release(active);return n;
+                }
+                release(n);
+            }
+        }finally{
+            if(Build.VERSION.SDK_INT<33)for(AccessibilityWindowInfo w:windows)if(w!=null)w.recycle();
+        }
+        return active;
+    }
+    private static Label launchButton(List<Label> labels,String text){
+        Label once=find(labels,Rules.OPEN_ONCE);
+        if(once!=null)return once;
+        // A three-option dialog may never fall back to "always open" or a
+        // generic permission button if the one-time option is inaccessible.
+        if(Rules.openOncePrompt(text)||Rules.any(text,"始终打开","总是打开","Always open"))return null;
+        return find(labels,Rules.LAUNCH_CONFIRM);
+    }
     private boolean confirmOpenApp(String expectedPackage,int expectedWindow){
-        if(!Rules.MUSIC.equals(expectedPackage)&&!Rules.systemDialogHost(expectedPackage))return false;
-        AccessibilityNodeInfo fresh=getRootInActiveWindow();
+        boolean trusted=trustedDialogHost(expectedPackage);
+        if(!Rules.MUSIC.equals(expectedPackage)&&!trusted)return false;
+        AccessibilityNodeInfo fresh=taskRoot();
         try{
             if(fresh==null||fresh.getWindowId()!=expectedWindow||fresh.getPackageName()==null||
                     !expectedPackage.contentEquals(fresh.getPackageName()))return false;
             List<Label> labels=new ArrayList<>();collect(fresh,labels,new int[]{0},0);
             String text=joined(labels);
-            if(!Rules.launchPrompt(expectedPackage,text)||Rules.permissionPrompt(expectedPackage,text))return false;
-            Label button=find(labels,Rules.LAUNCH_CONFIRM);
-            return button!=null&&clickNode(fresh,button,new int[]{0},0);
+            if(!Rules.launchPrompt(expectedPackage,text,trusted)||Rules.permissionPrompt(expectedPackage,text,trusted))return false;
+            Label button=launchButton(labels,text);
+            if(button==null)return false;
+            if(clickNode(fresh,button,new int[]{0},0))return true;
+            // Only the explicitly identified one-time button may use the
+            // coordinate fallback. Never tap a generic system permission.
+            if(!Rules.openOncePrompt(text)||!Rules.exact(button.text,Rules.OPEN_ONCE))return false;
+            return tapPoint(button,expectedPackage,expectedWindow,true);
         }finally{release(fresh);}
     }
     private android.util.DisplayMetrics screenMetrics(){
@@ -268,9 +322,12 @@ public final class ListenService extends AccessibilityService {
     // Navigation deliberately uses the verified label's own center. A clickable
     // ancestor may span a whole recommendation card or adjacent tab.
     private boolean tapNavigation(Label label,int expectedWindow){
-        if(label==null||!stillMusic()||label.bounds.isEmpty())return false;
-        AccessibilityNodeInfo fresh=getRootInActiveWindow();
-        try{if(fresh==null||fresh.getWindowId()!=expectedWindow||!Rules.MUSIC.contentEquals(fresh.getPackageName()==null?"":fresh.getPackageName()))return false;}
+        return tapPoint(label,Rules.MUSIC,expectedWindow,false);
+    }
+    private boolean tapPoint(Label label,String expectedPackage,int expectedWindow,boolean systemDialog){
+        if(label==null||label.bounds.isEmpty())return false;
+        AccessibilityNodeInfo fresh=systemDialog?taskRoot():getRootInActiveWindow();
+        try{if(fresh==null||fresh.getWindowId()!=expectedWindow||!expectedPackage.contentEquals(fresh.getPackageName()==null?"":fresh.getPackageName()))return false;}
         finally{release(fresh);}
         android.util.DisplayMetrics m=screenMetrics();int x=label.bounds.centerX(),y=label.bounds.centerY();
         if(x<0||x>=m.widthPixels||y<0||y>=m.heightPixels)return false;
@@ -399,6 +456,20 @@ public final class ListenService extends AccessibilityService {
                                         ||q.left-combined.right>Math.max(3,b.height()/2)||q.left<combined.left)break;
                                 word+=next.getText();combined.union(q);
                                 if(NavGeometry.knownNavWord(word))labels.add(new Label(word,combined,true));
+                            }
+                        }
+                    }
+                    // A receipt's close icon is often drawn rather than exposed
+                    // as an accessibility node or text. Verify its circular
+                    // background and diagonal cross, relative to the title.
+                    if(Rules.minuteUpgradePopup(joined(labels))){
+                        for(Label title:labels){
+                            if(!Rules.any(title.text,"恭喜获得60分钟免费听","恭喜获得60分免费听"))continue;
+                            PopupCloseDetector.Hit hit=PopupCloseDetector.find(bitmap.getWidth(),bitmap.getHeight(),title.bounds.left,title.bounds.top,title.bounds.right,title.bounds.bottom,bitmap::getPixel);
+                            if(hit!=null){
+                                Rect b=new Rect(hit.x-hit.radius,hit.y-hit.radius,hit.x+hit.radius,hit.y+hit.radius);
+                                if(!Rect.intersects(excluded,b))labels.add(new Label("×",b,true));
+                                break;
                             }
                         }
                     }

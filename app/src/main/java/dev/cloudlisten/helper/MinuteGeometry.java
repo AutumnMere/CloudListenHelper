@@ -45,8 +45,8 @@ final class MinuteGeometry {
             int index=-1;double best=Double.MAX_VALUE;
             for(int i=0;i<tokens.size();i++){
                 var t=tokens.get(i);
-                if(!Rules.exact(t.text,Rules.CLOSE)||t.x()<=title.x()+w*.15||
-                    Math.abs(t.y()-title.y())>h*.05||t.x()<w*.68)continue;
+                if(!Rules.exact(t.text,Rules.CLOSE)||t.x()<=Math.max(title.r,title.x()+w*.14)||
+                    Math.abs(t.y()-title.y())>Math.min(h*.05,w*.10)||t.x()<w*.68)continue;
                 double distance=Math.abs(t.y()-title.y());
                 if(distance<best){best=distance;index=i;}
             }

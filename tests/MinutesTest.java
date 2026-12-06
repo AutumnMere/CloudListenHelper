@@ -61,7 +61,7 @@ public final class MinutesTest {
         eq(e.tick(panel(60,true),n+3500),OPEN_MINUTE_CARD,"second card");
         eq(e.rounds,2,"second ad");
         n=watch(e,n+4500);
-        String popup="恭喜获得60分钟免费听 已到账60分钟 看视频得更多 点击一下升级90分钟免费听";
+        String popup="恭喜获得60分钟免费听 看视频得更多 点击一下升级90分钟免费听";
         eq(e.tick(page("02天00时13分",false,true,popup),n+500),NONE,"first balance observation");
         eq(e.tick(page("02天00时13分",false,true,popup),n+1500),DISMISS_MINUTE_UPGRADE,"dismiss optional upsell");
         eq(e.earnedMinutes,90,"90 received");
@@ -101,6 +101,41 @@ public final class MinutesTest {
         }
         var falseButton=MinuteGeometry.choose(List.of(t("看广告免费听",204,146,365,55,1,1),t("点击后停留8秒",148,434,175,25,1,1),t("+30分钟",456,434,110,30,1,1)),576,1280);
         eq(falseButton.button,-1,"no click on title");
+        // Screenshot regression: receipt exists without a visible balance or
+        // "已到账" label, and lower advertising close icon is not the modal close.
+        eq(Rules.minuteUpgradePopup("恭喜获得60分钟免费听 看视频得更多 点击一下 升级90分钟免费听"),true,"actual modal");
+        eq(Rules.minuteUpgradePopup("看视频得更多 升级90分钟免费听"),false,"upsell alone");
+        for(int[] size:new int[][]{{832,1850},{360,780},{1080,1920},{768,1024}}){
+            double x=size[0]/576.0,y=size[1]/1280.0;
+            var popupTokens=List.of(t("恭喜获得60分钟免费听",288,638,328,30,x,y),
+                t("×",504,626,34,34,x,y),t("×",537,1108,21,21,x,y));
+            eq(MinuteGeometry.upgradeClose(popupTokens,size[0],size[1]),1,"top right close "+size[0]);
+        }
+        e=begin(8,"02天04时54分");eq(e.tick(panel(60,true),2500),OPEN_MINUTE_CARD,"start second");
+        n=watch(e,3000);
+        var receipt=page("无法读取",false,true,popup);
+        eq(e.tick(receipt,n+500),NONE,"receipt first observation");
+        eq(e.tick(receipt,n+1500),DISMISS_MINUTE_UPGRADE,"receipt without balance");
+        eq(e.earnedMinutes,60,"receipt counted once");
+        eq(e.tick(receipt,n+2500),NONE,"dismiss debounce");
+        eq(e.tick(receipt,n+5500),DISMISS_MINUTE_UPGRADE,"bounded close retry");
+        eq(e.earnedMinutes,60,"retry never duplicates");
+        eq(e.tick(page("02天05时54分",false,true,""),n+6500),NONE,"receipt closed");
+        eq(e.state,NEXT,"resume after close");
+        // Synthetic cross: dark circular disc with four bright diagonal arms.
+        // The lower advertisement close is outside the search region.
+        PopupCloseDetector.Pixels pixels=(x,y)->{
+            int dx=x-805,dy=y-1000;
+            if(dx*dx+dy*dy<=32*32){
+                if(Math.abs(Math.abs(dx)-Math.abs(dy))<=3&&Math.abs(dx)<=14&&Math.abs(dy)<=14)return 0xfffefefe;
+                return 0xffd0c4c4;
+            }
+            return 0xfffcecec;
+        };
+        var hit=PopupCloseDetector.find(921,2048,200,998,724,1045,pixels);
+        eq(hit!=null,true,"visual close detected");
+        eq(Math.abs(hit.x-805)<8&&Math.abs(hit.y-1000)<8,true,"visual center");
+        eq(PopupCloseDetector.find(921,2048,200,998,724,1045,(x,y)->0xfffcecec)==null,true,"blank background never tapped");
         System.out.println("PASS: "+checks+" two-stage minute-panel and reward assertions");
     }
 }

@@ -46,6 +46,21 @@ public final class RecoveryTest {
         e=ad();eq(e.tick(launch,2500),CONFIRM_LAUNCH,"first confirm");eq(e.tick(launch,5000),CONFIRM_LAUNCH,"second confirm");eq(e.tick(launch,7500),CONFIRM_LAUNCH,"third confirm");eq(e.tick(launch,10000),STOP,"bounded");
         e=ad();eq(e.tick(permission,2500),NONE,"manual choice");eq(e.tick(permission,93000),STOP,"permission timeout");
         e=new Engine(8);e.start(1000);eq(e.tick(launch,1500),STOP,"no unrelated opening");
+        String launchText=Rules.norm("“网易云音乐”想要打开“中国移动” 始终打开 仅打开一次 取消");
+        eq(Rules.openOncePrompt(launchText),true,"observed one-time dialog");
+        eq(Rules.launchPrompt("com.vendor.systemdialog",launchText,true),true,"trusted OEM host");
+        eq(Rules.launchPrompt("com.vendor.systemdialog",launchText,false),false,"untrusted host");
+        eq(Rules.permissionPrompt("com.vendor.systemdialog",launchText,true),false,"not runtime permission");
+        eq(Rules.launchPrompt("com.vendor.systemdialog",Rules.norm("网易云音乐想要打开相机权限 始终打开 仅打开一次 取消"),true),false,"sensitive request");
+        eq(Rules.exact("始终打开",Rules.LAUNCH_CONFIRM),false,"never persistent grant");
+        eq(Rules.exact("仅打开一次",Rules.LAUNCH_CONFIRM),true,"one-time grant");
+        e=ad();eq(e.tick(external(TAO),2500),NONE,"external");
+        for(long time=3000;time<12500;time+=500)eq(e.tick(external(TAO),time),NONE,"dwell");
+        eq(e.tick(external(TAO),12500),RETURN_MUSIC,"return requested");
+        eq(e.tick(launch,13000),CONFIRM_LAUNCH,"late launch dialog");
+        eq(e.state,WAIT_JUMP,"must wait for real target");
+        eq(e.tick(external("com.chinamobile"),13500),NONE,"fresh target");
+        eq(e.state,EXTERNAL,"fresh dwell");
         System.out.println("PASS: "+checks+" navigation, permission safety, chained app and recovery assertions");
     }
 }
