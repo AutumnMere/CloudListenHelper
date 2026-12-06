@@ -1,6 +1,7 @@
 package dev.cloudlisten.helper;
 import static dev.cloudlisten.helper.InterruptGuard.Decision.*;
-import static dev.cloudlisten.helper.Engine.Action.*;
+import static dev.cloudlisten.helper.Engine.Action.NONE;
+import static dev.cloudlisten.helper.Engine.Action.RETURN_MUSIC;
 
 public final class InterruptTest {
     static int checks;
