@@ -3,12 +3,13 @@ package dev.cloudlisten.helper;
 /** Pure Java state machine; all timing uses monotonic milliseconds supplied by the caller. */
 final class Engine {
     enum Mode { PUZZLE, MINUTES, AUTO }
-    enum State { IDLE, NAVIGATE, LOAD_AD, WAIT_JUMP, EXTERNAL, RETURN_AD, WAIT_REWARD, NEXT, DONE, PAUSED }
-    enum Action { NONE, OPEN_HOME, OPEN_TAB, REVEAL_TAB, NAV_BACK, OPEN_AD, OPEN_MINUTES, JUMP, CONFIRM_LAUNCH, RETURN_MUSIC, CLOSE_AD, BACK, STOP }
+    enum State { IDLE, NAVIGATE, MINUTE_PANEL, LOAD_AD, WAIT_JUMP, EXTERNAL, RETURN_AD, WAIT_REWARD, NEXT, DONE, PAUSED }
+    enum Action { NONE, OPEN_HOME, OPEN_TAB, REVEAL_TAB, NAV_BACK, OPEN_AD, OPEN_MINUTES, OPEN_MINUTE_CARD, DISMISS_MINUTE_UPGRADE, JUMP, CONFIRM_LAUNCH, RETURN_MUSIC, CLOSE_AD, BACK, STOP }
     static final class Screen {
         final String pkg, text;
         final boolean tab, entry, jump, close, home, strip, launchConfirm, permissionPrompt, wrongDaily, navLoading, minuteEntry;
-        final int remaining;
+        final int remaining,cardAmount,cardDwell;
+        final boolean cardAvailable;
         Screen(String pkg, String text, boolean tab, boolean entry, boolean jump, boolean close) {
             this(pkg,text,tab,entry,jump,close,false,false,false,false);
         }
@@ -23,19 +24,26 @@ final class Engine {
         Screen(String pkg,String text,boolean tab,boolean entry,boolean jump,boolean close,
                boolean home,boolean strip,boolean launchConfirm,boolean permissionPrompt,boolean wrongDaily,boolean navLoading,
                boolean minuteEntry,int remaining) {
+            this(pkg,text,tab,entry,jump,close,home,strip,launchConfirm,permissionPrompt,wrongDaily,navLoading,minuteEntry,remaining,0,0,false);
+        }
+        Screen(String pkg,String text,boolean tab,boolean entry,boolean jump,boolean close,
+               boolean home,boolean strip,boolean launchConfirm,boolean permissionPrompt,boolean wrongDaily,boolean navLoading,
+               boolean minuteEntry,int remaining,int cardAmount,int cardDwell,boolean cardAvailable) {
             this.pkg=pkg==null?"":pkg; this.text=Rules.norm(text); this.tab=tab; this.entry=entry; this.jump=jump; this.close=close;
             this.home=home;this.strip=strip;this.launchConfirm=launchConfirm;this.permissionPrompt=permissionPrompt;
-            this.wrongDaily=wrongDaily;this.navLoading=navLoading;this.minuteEntry=minuteEntry;this.remaining=remaining;
+            this.wrongDaily=wrongDaily;this.navLoading=navLoading;this.minuteEntry=minuteEntry;this.remaining=remaining;this.cardAmount=cardAmount;this.cardDwell=cardDwell;this.cardAvailable=cardAvailable;
         }
     }
     State state = State.IDLE;
     String message = "等待启动";
-    int pieces, minuteClaims, rounds, dwell;
+    int pieces, minuteClaims, earnedMinutes, rounds, dwell;
     private final int maxRounds;
     private final Mode mode;
     private Mode kind=Mode.PUZZLE;
     private int baseline=-1,candidateValue=-1;
-    private long roundStart,candidateAt;
+    private long roundStart,candidateAt,upgradeDismissAt;
+    private int minuteStage,groupConfirmed,expectedStage;
+    private boolean upgradeDismissed;
     private long begun, entered, externalSince, rewardAt, lastClose;
     private boolean reward, usedBack, closeIssued, externalQualified;
     private long navActionAt, confirmAt, permissionSince, unknownExternalSince, retryAt;
@@ -46,8 +54,8 @@ final class Engine {
     Engine(int maxRounds) {this(maxRounds,Mode.PUZZLE);}
     Engine(int maxRounds,Mode mode) {this.maxRounds=Math.max(1,Math.min(12,maxRounds));this.mode=mode==null?Mode.PUZZLE:mode;}
     void start(long now) {
-        begun=now; pieces=minuteClaims=rounds=dwell=0; lastTick=now; reward=false;
-        kind=mode==Mode.MINUTES?Mode.MINUTES:Mode.PUZZLE;baseline=candidateValue=-1;candidateAt=roundStart=0;
+        begun=now; pieces=minuteClaims=earnedMinutes=rounds=dwell=0; lastTick=now; reward=false;
+        kind=mode==Mode.MINUTES?Mode.MINUTES:Mode.PUZZLE;baseline=candidateValue=-1;candidateAt=roundStart=0;minuteStage=groupConfirmed=expectedStage=0;upgradeDismissed=false;upgradeDismissAt=0;
         navActionAt=confirmAt=permissionSince=unknownExternalSince=retryAt=0;
         tabAttempts=homeAttempts=revealAttempts=navBackAttempts=confirms=packageChanges=returnAttempts=0;
         launchPromptActive=false;go(State.NAVIGATE,now,"自动进入网易云免费听页面");
@@ -75,18 +83,45 @@ final class Engine {
         Mode next=choose(s);
         return next==Mode.MINUTES?s.minuteEntry&&s.remaining>=0&&!Rules.minuteDailyLimit(s.text):s.entry&&!Rules.puzzleDailyLimit(s.text);
     }
-    private String confirmedMessage(){return kind==Mode.MINUTES?"已确认30分钟免费听到账":"已确认一块拼图";}
+    private String confirmedMessage(){return kind==Mode.MINUTES?"已确认"+minuteStage+"分钟免费听到账":"已确认一块拼图";}
+    private void clearCandidate(){candidateAt=0;candidateValue=-1;}
     private void observeMinutes(Screen s,long now){
-        if(kind!=Mode.MINUTES||reward||!rewardPhase()||baseline<0||!Rules.MUSIC.equals(s.pkg)||!Rules.freeListenPage(s.text)||s.remaining<0){
-            candidateAt=0;candidateValue=-1;return;
+        if(kind!=Mode.MINUTES||reward||!rewardPhase()||baseline<0||minuteStage==0||!Rules.MUSIC.equals(s.pkg)){
+            clearCandidate();return;
         }
-        // The balance must rise by nearly the full promised reward; account for
-        // the elapsed real playback time. Two stable observations are required.
-        long elapsed=Math.max(0,(now-roundStart)/1000);
-        long minimum=Math.max(0,baseline-elapsed)+1740;
-        if(s.remaining<minimum||s.remaining>baseline+1860){candidateAt=0;candidateValue=-1;return;}
-        if(candidateAt==0||Math.abs(s.remaining-candidateValue)>12){candidateAt=now;candidateValue=s.remaining;return;}
-        if(now-candidateAt>=500){reward=true;minuteClaims++;rewardAt=now;candidateAt=0;}
+        boolean panel=Rules.minutePanel(s.text);
+        // The first receipt is independently evidenced by the panel switching
+        // from its +30 card to the +60 card after the user-started ad.
+        int evidence=-1;
+        if(minuteStage==30&&panel&&s.cardAmount==60)evidence=-60;
+        if(!panel&&Rules.freeListenPage(s.text)&&s.remaining>=0){
+            int total=groupConfirmed+minuteStage;
+            long elapsed=Math.max(0,(now-roundStart)/1000);
+            long expected=baseline+total*60L;
+            // The real UI has minute-only precision when days/hours are shown.
+            // Allow rounding and elapsed playback, not a different reward amount.
+            long minimum=Math.max(0,baseline-elapsed)+total*60L-120;
+            if(s.remaining>=minimum&&s.remaining<=expected+120)evidence=s.remaining;
+        }
+        if(evidence==-1){clearCandidate();return;}
+        if(candidateAt==0||((evidence<0||candidateValue<0)?evidence!=candidateValue:Math.abs(evidence-candidateValue)>65)){
+            candidateAt=now;candidateValue=evidence;return;
+        }
+        if(now-candidateAt>=500){
+            reward=true;minuteClaims++;earnedMinutes+=minuteStage;groupConfirmed+=minuteStage;rewardAt=now;clearCandidate();
+        }
+    }
+    private void resetAd(){
+        reward=false;usedBack=false;closeIssued=false;externalQualified=false;externalSince=0;externalPackage="";dwell=0;
+        confirms=packageChanges=returnAttempts=0;confirmAt=permissionSince=unknownExternalSince=retryAt=0;launchPromptActive=false;clearCandidate();
+    }
+    private Action startMinuteCard(Screen s,long now){
+        if(rounds>=maxRounds)return halt(now,"已达到本次广告次数上限");
+        if(!s.cardAvailable||s.cardDwell<=0||(s.cardAmount!=30&&s.cardAmount!=60))return Action.NONE;
+        if(expectedStage!=0&&s.cardAmount!=expectedStage)return Action.NONE;
+        resetAd();minuteStage=s.cardAmount;dwell=s.cardDwell;rounds++;
+        go(State.WAIT_JUMP,now,"第 "+rounds+" 个广告 · +"+minuteStage+"分钟 · 停留 "+dwell+"秒");
+        return Action.OPEN_MINUTE_CARD;
     }
     Action tick(Screen s,long now) {
         if (!active()) return Action.NONE;
@@ -96,7 +131,9 @@ final class Engine {
         lastTick=now;
         boolean music=Rules.MUSIC.equals(s.pkg);
         boolean puzzle=music && Rules.puzzlePage(s.text);
-        boolean page=music && (puzzle||Rules.freeListenPage(s.text));
+        boolean panel=music&&Rules.minutePanel(s.text);
+        boolean upgrade=music&&Rules.minuteUpgradePopup(s.text);
+        boolean page=music && !panel && (puzzle||Rules.freeListenPage(s.text));
         // A system dialog is never time spent in the advertised app.
         if (s.permissionPrompt) {
             externalSince=0;launchPromptActive=false;
@@ -122,10 +159,27 @@ final class Engine {
         if (launchPromptActive) {launchPromptActive=false;externalSince=0;}
         if (music && Rules.pieceReward(s.text)) noteReward(now);
         observeMinutes(s,now);
+        if(kind==Mode.MINUTES&&music&&reward&&rewardPhase()){
+            if(upgrade){
+                if(!upgradeDismissed){
+                    upgradeDismissed=true;upgradeDismissAt=now;message="60分钟已到账，关闭可选90分钟升级活动";
+                    return Action.DISMISS_MINUTE_UPGRADE;
+                }
+                if(now-upgradeDismissAt>12000)return halt(now,"升级活动弹窗未关闭，请手动关闭");
+                return Action.NONE;
+            }
+            if(panel&&minuteStage==30&&s.cardAmount==60){
+                if(rounds>=maxRounds)return halt(now,"已确认30分钟到账，达到本次广告次数上限");
+                expectedStage=60;minuteStage=0;reward=false;
+                go(State.MINUTE_PANEL,now,"第一条广告已到账30分钟，等待第二条+60分钟");
+                return Action.NONE;
+            }
+            if(page){go(State.NEXT,now,confirmedMessage());return Action.NONE;}
+        }
         if (music && mode==Mode.PUZZLE && Rules.goal(s.text)) return done(now,"页面显示拼图目标已完成或剩余时长接近24小时，请核对");
         if (page && (state==State.NAVIGATE||state==State.NEXT)) {
             if(choose(s)==Mode.MINUTES&&Rules.minuteDailyLimit(s.text))return done(now,"30分钟任务显示已达领取上限");
-            if(mode==Mode.AUTO&&choose(s)==Mode.PUZZLE&&Rules.goal(s.text))return done(now,"拼图目标已完成，请核对免费听时长");
+            // Auto mode switches only on an actual puzzle-limit message, not a large remaining balance.
         }
         if (s.pkg.isEmpty()) {
             if (state==State.EXTERNAL) externalSince=0;
@@ -136,6 +190,14 @@ final class Engine {
             case NAVIGATE:
                 if (!music) {
                     if (now-entered>15_000) return halt(now,"未进入网易云音乐，请手动打开");
+                    return Action.NONE;
+                }
+                if (upgrade){message="请先关闭已存在的额外奖励活动";return Action.NONE;}
+                if (panel && (mode==Mode.MINUTES||mode==Mode.AUTO)) {
+                    if(navActionAt==0||now-navActionAt>=3500){
+                        if(navBackAttempts>=2)return halt(now,"无法从已有30分钟面板返回首页读取时长");
+                        navBackAttempts++;navActionAt=now;return Action.NAV_BACK;
+                    }
                     return Action.NONE;
                 }
                 if (page && ready(s)) return launch(now,s);
@@ -158,6 +220,18 @@ final class Engine {
                     homeAttempts++;navActionAt=now;message="先回到网易云首页";return Action.OPEN_HOME;
                 }
                 message="等待识别可靠的首页导航栏";return Action.NONE;
+            case MINUTE_PANEL:
+                if(!music){
+                    if(now-entered>18000)return halt(now,"30分钟面板未打开");
+                    return Action.NONE;
+                }
+                if(panel){
+                    if(now-entered>25000)return halt(now,"未识别到符合当前进度的广告卡片");
+                    if(expectedStage!=0&&s.cardAmount!=expectedStage){message="等待第二条广告卡片更新";return Action.NONE;}
+                    return startMinuteCard(s,now);
+                }
+                if(now-entered>20000)return halt(now,"30分钟任务面板未加载，请核对");
+                return Action.NONE;
             case LOAD_AD:
                 if (!music) {
                     if (Rules.blockedPackage(s.pkg)) return Action.NONE;
@@ -185,11 +259,12 @@ final class Engine {
                     externalPackage=s.pkg; externalSince=now;go(State.EXTERNAL,now,"等待真实停留 "+dwell+" 秒");return Action.NONE;
                 }
                 if (reward && page) {go(State.NEXT,now,confirmedMessage());return Action.NONE;}
+                if(kind==Mode.MINUTES&&(panel||page||upgrade)&&now-entered>16000)return halt(now,"广告未跳转或未确认完成，请手动核对");
                 if (now-entered>16_000) return halt(now,"未检测到广告目标应用打开，请手动处理");
                 return Action.NONE;
             case EXTERNAL:
                 if (music) {
-                    if (!externalQualified && !reward) return halt(now,"提前返回网易云，未确认满足停留要求");
+                    if (kind!=Mode.MINUTES&&!externalQualified && !reward) return halt(now,"提前返回网易云，未确认满足停留要求");
                     go(State.RETURN_AD,now,"已返回网易云，等待广告结算");return Action.NONE;
                 }
                 if (!s.pkg.equals(externalPackage)) {
@@ -216,7 +291,7 @@ final class Engine {
                     }
                     return Action.NONE;
                 }
-                if (page) {go(State.WAIT_REWARD,now,"等待网易云确认任务奖励");return Action.NONE;}
+                if (page || kind==Mode.MINUTES&&(panel||upgrade)) {go(State.WAIT_REWARD,now,"等待网易云确认任务奖励");return Action.NONE;}
                 if (now-entered<2200) return Action.NONE;
                 if (!closeIssued && (externalQualified || Rules.adReward(s.text)) && s.close && Rules.adContext(s.text)) {
                     closeIssued=true; lastClose=now;return Action.CLOSE_AD;
@@ -229,15 +304,15 @@ final class Engine {
             case WAIT_REWARD:
                 if (!music) return halt(now,"奖励确认时离开网易云，已暂停");
                 if (reward && page) {go(State.NEXT,now,confirmedMessage());return Action.NONE;}
-                if (!page && externalQualified && !usedBack && s.close && Rules.adContext(s.text) && now-lastClose>2500) {
+                if (!page && !panel && !upgrade && externalQualified && !usedBack && s.close && Rules.adContext(s.text) && now-lastClose>2500) {
                     usedBack=true;return Action.CLOSE_AD;
                 }
                 if (now-entered>16_000) return halt(now,"未确认本轮权益到账；不重复观看，请核对");
                 return Action.NONE;
             case NEXT:
                 if (!music) return halt(now,"已离开网易云，暂停下一轮");
-                if (rounds>=maxRounds) return halt(now,"达到本次广告次数上限：拼图 "+pieces+" 块，30分钟 "+minuteClaims+" 次");
-                if (page && ready(s) && now-rewardAt>=3000 && now-entered>=1200 && !Rules.pieceReward(s.text)) return launch(now,s);
+                if (rounds>=maxRounds) return halt(now,"达到本次广告次数上限：拼图 "+pieces+" 块，免费听 "+earnedMinutes+" 分钟");
+                if (page && !upgrade && ready(s) && now-rewardAt>=3000 && now-entered>=1200 && !Rules.pieceReward(s.text)) return launch(now,s);
                 if (now-entered>16_000) return halt(now,"未发现下一轮可用任务入口，或活动已达上限");
                 return Action.NONE;
             default:return Action.NONE;
@@ -245,11 +320,14 @@ final class Engine {
     }
     private Action launch(long now,Screen s) {
         if (rounds>=maxRounds) return halt(now,"达到本次次数上限");
-        kind=choose(s);baseline=kind==Mode.MINUTES?s.remaining:-1;candidateAt=0;candidateValue=-1;roundStart=now;
-        rounds++; reward=false; usedBack=false; closeIssued=false; externalQualified=false; externalSince=0; externalPackage="";dwell=0;
-        confirms=packageChanges=returnAttempts=0;confirmAt=permissionSince=unknownExternalSince=retryAt=0;launchPromptActive=false;
-        go(State.LOAD_AD,now,"第 "+rounds+" 轮："+(kind==Mode.MINUTES?"领30分钟":"点亮拼图")+"，等待广告");
-        return kind==Mode.MINUTES?Action.OPEN_MINUTES:Action.OPEN_AD;
+        kind=choose(s);resetAd();baseline=kind==Mode.MINUTES?s.remaining:-1;roundStart=now;
+        minuteStage=groupConfirmed=expectedStage=0;upgradeDismissed=false;upgradeDismissAt=0;
+        if(kind==Mode.MINUTES){
+            go(State.MINUTE_PANEL,now,"打开独立领时长面板，读取本组广告");
+            return Action.OPEN_MINUTES;
+        }
+        rounds++;go(State.LOAD_AD,now,"第 "+rounds+" 轮：点亮拼图，等待广告");
+        return Action.OPEN_AD;
     }
     void actionFailed(Action action,long now) {
         if (!active()) return;

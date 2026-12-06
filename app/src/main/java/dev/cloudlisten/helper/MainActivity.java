@@ -36,15 +36,15 @@ public final class MainActivity extends Activity {
         ScrollView sc=new ScrollView(this);sc.setFillViewport(true);sc.setBackgroundColor(PAPER);sc.setClipToPadding(false);
         content=new LinearLayout(this);content.setOrientation(LinearLayout.VERTICAL);content.setPadding(dp(22),dp(22),dp(22),dp(28));sc.addView(content,new ScrollView.LayoutParams(-1,-2));setContentView(sc);
         if(Build.VERSION.SDK_INT>=35)sc.setOnApplyWindowInsetsListener((v,insets)->{android.graphics.Insets i=insets.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout());v.setPadding(i.left,i.top,i.right,i.bottom);return insets;});
-        TextView eyebrow=text("CLOUD LISTEN  /  0.1.4",11,RED,true);content.addView(eyebrow);space(content,8);
+        TextView eyebrow=text("CLOUD LISTEN  /  0.1.5",11,RED,true);content.addView(eyebrow);space(content,8);
         content.addView(text("云听助手",34,INK,true));space(content,5);content.addView(text("免费听 · 拼图 / 30分钟任务辅助",15,SECOND,false));space(content,24);
         LinearLayout hero=panel();content.addView(hero);hero.addView(text("本次目标",12,SECOND,false));space(hero,5);goalTitle=text("24 小时免费听",27,INK,true);hero.addView(goalTitle);space(hero,16);
-        count=text("拼图 0 · 30分钟 0 次",18,RED,true);hero.addView(count);space(hero,5);runState=text("尚未启动",13,SECOND,false);hero.addView(runState);space(content,14);
+        count=text("拼图 0 · 时长 0 分钟",18,RED,true);hero.addView(count);space(hero,5);runState=text("尚未启动",13,SECOND,false);hero.addView(runState);space(content,14);
         LinearLayout permission=panel();content.addView(permission);permission.addView(text("01  ·  服务权限",14,INK,true));space(permission,8);serviceState=text("等待检查",14,SECOND,false);permission.addView(serviceState);space(permission,12);
         settings=button("打开无障碍设置",false);permission.addView(settings);settings.setOnClickListener(v->startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));space(content,14);
         LinearLayout options=panel();content.addView(options);options.addView(text("02  ·  任务设置",14,INK,true));space(options,12);
         modeGroup=new android.widget.RadioGroup(this);modeGroup.setOrientation(LinearLayout.VERTICAL);
-        addMode("拼图得24小时",MODE_PUZZLE);addMode("每轮领取30分钟",MODE_MINUTES);addMode("拼图优先，明确达到每日上限后切换",MODE_AUTO);
+        addMode("拼图得24小时",MODE_PUZZLE);addMode("领时长（30+60分钟）",MODE_MINUTES);addMode("拼图优先，明确达到每日上限后切换",MODE_AUTO);
         options.addView(modeGroup);space(options,8);
         LinearLayout line=new LinearLayout(this);line.setGravity(Gravity.CENTER_VERTICAL);TextView limit=text("本次最多广告轮数",14,INK,false);line.addView(limit,new LinearLayout.LayoutParams(0,-2,1));limitValue=text("8 轮",14,RED,true);line.addView(limitValue);options.addView(line);
         rounds=new SeekBar(this);rounds.setMax(11);rounds.setProgress(7);options.addView(rounds,new LinearLayout.LayoutParams(-1,dp(46)));rounds.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){public void onStartTrackingTouch(SeekBar s){}public void onStopTrackingTouch(SeekBar s){}public void onProgressChanged(SeekBar s,int n,boolean u){limitValue.setText((n+1)+" 轮");}});
@@ -72,10 +72,10 @@ public final class MainActivity extends Activity {
     @Override public void onResume(){super.onResume();handler.removeCallbacks(refresh);handler.post(refresh);}
     @Override public void onPause(){handler.removeCallbacks(refresh);super.onPause();}
     private void update(){if(start==null)return;ListenService s=ListenService.current();boolean available=s!=null, active=available&&s.running();serviceState.setText(available?"已连接，可以启动任务":"未连接，请启用云听助手无障碍服务");serviceState.setTextColor(available?0xff36734d:SECOND);
-        runState.setText(available?s.status():"尚未连接服务");count.setText(available?"拼图 "+s.confirmed()+" · 30分钟 "+s.minuteClaims()+" 次 / "+s.attempts()+" 轮":"拼图 0 · 30分钟 0 次");for(int i=0;i<modeGroup.getChildCount();i++)modeGroup.getChildAt(i).setEnabled(!active);start.setEnabled(available&&!active&&consent.isChecked());start.setAlpha(start.isEnabled()?1f:.45f);stop.setEnabled(active);stop.setAlpha(active?1f:.45f);rounds.setEnabled(!active);ocr.setEnabled(!active&&Build.VERSION.SDK_INT>=30);}
+        runState.setText(available?s.status():"尚未连接服务");count.setText(available?"拼图 "+s.confirmed()+" · 时长 "+s.earnedMinutes()+" 分钟 / "+s.attempts()+" 轮":"拼图 0 · 时长 0 分钟");for(int i=0;i<modeGroup.getChildCount();i++)modeGroup.getChildAt(i).setEnabled(!active);start.setEnabled(available&&!active&&consent.isChecked());start.setAlpha(start.isEnabled()?1f:.45f);stop.setEnabled(active);stop.setAlpha(active?1f:.45f);rounds.setEnabled(!active);ocr.setEnabled(!active&&Build.VERSION.SDK_INT>=30);}
     private void addMode(String title,int id){android.widget.RadioButton b=new android.widget.RadioButton(this);b.setId(id);b.setText(title);b.setTextColor(INK);b.setTextSize(14);modeGroup.addView(b);}
     private Engine.Mode selectedMode(){int id=modeGroup.getCheckedRadioButtonId();return id==MODE_MINUTES?Engine.Mode.MINUTES:id==MODE_AUTO?Engine.Mode.AUTO:Engine.Mode.PUZZLE;}
-    private void updateGoal(){goalTitle.setText(selectedMode()==Engine.Mode.MINUTES?"每轮领取30分钟":selectedMode()==Engine.Mode.AUTO?"拼图优先 · 自动切换":"24 小时免费听");}
+    private void updateGoal(){goalTitle.setText(selectedMode()==Engine.Mode.MINUTES?"领时长（30+60分钟）":selectedMode()==Engine.Mode.AUTO?"拼图优先 · 自动切换":"24 小时免费听");}
     private int dp(float v){return (int)(v*getResources().getDisplayMetrics().density+.5f);}
     private TextView text(String value,float size,int color,boolean bold){TextView t=new TextView(this);t.setText(value);t.setTextSize(size);t.setTextColor(color);if(bold)t.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));t.setLineSpacing(dp(2),1f);return t;}
     private GradientDrawable bg(int color,int radius,boolean border){GradientDrawable d=new GradientDrawable();d.setColor(color);d.setCornerRadius(dp(radius));if(border)d.setStroke(dp(1),BORDER);return d;}

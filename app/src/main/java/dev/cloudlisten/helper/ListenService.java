@@ -44,7 +44,7 @@ public final class ListenService extends AccessibilityService {
     private LinearLayout overlay;
     private TextView overlayStatus;
     private String status="等待启动";
-    private int confirmed, minuteClaims, attempts;
+    private int confirmed, minuteClaims, attempts, earnedMinutes;
     private int observedWindowId=-1;
     private String observedPackage="";
     private int stripDirection;
@@ -55,6 +55,7 @@ public final class ListenService extends AccessibilityService {
     String status() {return status;}
     int confirmed() {return confirmed;}
     int minuteClaims() {return minuteClaims;}
+    int earnedMinutes() {return earnedMinutes;}
     int attempts() {return attempts;}
     boolean running() {return engine.active();}
     private long now(){return SystemClock.elapsedRealtime();}
@@ -68,7 +69,7 @@ public final class ListenService extends AccessibilityService {
         if(engine.active())return false;
         allowOcr=useOcr && Build.VERSION.SDK_INT>=30;
         if(allowOcr && recognizer==null){try{recognizer=TextRecognition.getClient(new ChineseTextRecognizerOptions.Builder().build());}catch(RuntimeException e){allowOcr=false;}}
-        engine=new Engine(max,mode);generation++;ocr=null;previousOcr=null;confirmed=minuteClaims=attempts=0;
+        engine=new Engine(max,mode);generation++;ocr=null;previousOcr=null;confirmed=minuteClaims=attempts=earnedMinutes=0;
         observedWindowId=-1;observedPackage="";stripDirection=0;lastNavigationGesture=0;
         engine.start(now());
         showOverlay();updateStatus();
@@ -78,7 +79,7 @@ public final class ListenService extends AccessibilityService {
     }
     void stop(String message){
         if(engine.active())engine.stop(now(),message);
-        status=message;confirmed=engine.pieces;minuteClaims=engine.minuteClaims;attempts=engine.rounds;
+        status=message;confirmed=engine.pieces;minuteClaims=engine.minuteClaims;earnedMinutes=engine.earnedMinutes;attempts=engine.rounds;
         generation++;ocr=null;previousOcr=null;handler.removeCallbacks(loop);hideOverlay();
     }
     @Override public void onAccessibilityEvent(AccessibilityEvent e){
@@ -153,11 +154,13 @@ public final class ListenService extends AccessibilityService {
         boolean entry=find(screenLabels,Rules.ENTRY)!=null;
         boolean minuteEntry=find(screenLabels,Rules.MINUTE_ENTRY)!=null;
         int remaining=remainingTime(labels,frame);
+        MinuteGeometry.Card minuteCard=Rules.minutePanel(joined)?MinuteGeometry.choose(tokens,metrics.widthPixels,metrics.heightPixels):new MinuteGeometry.Card(0,0,-1);
+        int upgradeClose=Rules.minuteUpgradePopup(joined)?MinuteGeometry.upgradeClose(tokens,metrics.widthPixels,metrics.heightPixels):-1;
         boolean tab=find(navTop,TAB)!=null;
         Engine.Screen screen=new Engine.Screen(pkg,text.toString(),
             tab,entry,find(screenLabels,Rules.JUMP)!=null,find(screenLabels,Rules.CLOSE)!=null,
             find(navBottom,Rules.HOME)!=null,strip!=null,confirm,permission||(prompt&&!confirm),
-            Rules.wrongDailyPage(joined),tab&&Rules.any(joined,"加载中","正在加载"),minuteEntry,remaining);
+            Rules.wrongDailyPage(joined),tab&&Rules.any(joined,"加载中","正在加载"),minuteEntry,remaining,minuteCard.amount,minuteCard.dwell,minuteCard.button>=0);
         Engine.Action action=engine.tick(screen,time);
         boolean ok=true;
         switch(action){
@@ -168,6 +171,11 @@ public final class ListenService extends AccessibilityService {
             case CONFIRM_LAUNCH:ok=confirmOpenApp(pkg,windowId);break;
             case OPEN_AD:ok=click(root,screenLabels,Rules.ENTRY);break;
             case OPEN_MINUTES:ok=click(root,screenLabels,Rules.MINUTE_ENTRY);break;
+            case OPEN_MINUTE_CARD:ok=minuteCard.button>=0&&Rules.minutePanel(joined)&&tapNavigation(screenLabels.get(minuteCard.button),windowId);break;
+            case DISMISS_MINUTE_UPGRADE:
+                // The optional upsell is not part of the requested two-ad group.
+                ok=Rules.minuteUpgradePopup(joined)&&stillMusic()&&(upgradeClose>=0?
+                    tapNavigation(screenLabels.get(upgradeClose),windowId):performGlobalAction(GLOBAL_ACTION_BACK));break;
             case JUMP:ok=click(root,screenLabels,Rules.JUMP);break;
             case CLOSE_AD:ok=click(root,screenLabels,Rules.CLOSE);break;
             case BACK:ok=stillMusic()&&performGlobalAction(GLOBAL_ACTION_BACK);break;
@@ -181,15 +189,15 @@ public final class ListenService extends AccessibilityService {
     }
     private boolean needsOcr(Engine.Screen screen){
         switch(engine.state){
-            case NAVIGATE: return true;
+            case NAVIGATE: case MINUTE_PANEL: return true;
             case LOAD_AD: return true;
-            case RETURN_AD: return !screen.close||!Rules.adContext(screen.text);
+            case RETURN_AD: return true;
             case WAIT_REWARD: case NEXT: return true;
             default:return false;
         }
     }
-    private void updateStatus(){status=engine.message;confirmed=engine.pieces;minuteClaims=engine.minuteClaims;attempts=engine.rounds;
-        if(overlayStatus!=null)overlayStatus.setText("第 "+attempts+" 轮 · 拼图 "+confirmed+" · 30分 "+minuteClaims+"\n"+status);
+    private void updateStatus(){status=engine.message;confirmed=engine.pieces;minuteClaims=engine.minuteClaims;earnedMinutes=engine.earnedMinutes;attempts=engine.rounds;
+        if(overlayStatus!=null)overlayStatus.setText("第 "+attempts+" 轮 · 拼图 "+confirmed+" · "+earnedMinutes+"分\n"+status);
         if(!engine.active()) {generation++;ocr=null;previousOcr=null;hideOverlay();}
     }
     private int remainingTime(List<Label> tree,OcrFrame frame){
@@ -211,7 +219,7 @@ public final class ListenService extends AccessibilityService {
             Rect b=l.bounds;String t=Rules.norm(l.text);
             if(b.centerY()<=heading.bounds.centerY()||b.centerY()-heading.bounds.centerY()>m.heightPixels*.11
                 ||b.left<heading.bounds.left-m.widthPixels*.04||b.right>m.widthPixels*.72
-                ||!t.matches("[0-9小时分钟秒]+"))continue;
+                ||!t.matches("[0-9天小时分钟秒]+"))continue;
             candidates.add(l);
         }
         candidates.sort((x,y)->Integer.compare(x.bounds.left,y.bounds.left));

@@ -50,19 +50,42 @@ final class Rules {
         return n >= 3 && n <= 120 ? n : 0;
     }
     static boolean puzzlePage(String joined) { return contains(joined,"免费听时长剩余") && contains(joined,"拼图得24小时免费听"); }
-    private static final Pattern REMAINING = Pattern.compile("免费听时长剩余[?？]?(?:(\\d{1,3})小时)?(?:(\\d{1,4})分(?:钟)?)?(?:(\\d{1,2})秒)?");
+    private static final Pattern REMAINING = Pattern.compile("免费听时长剩余[?？]?(?:(\\d{1,3})天)?(?:(\\d{1,3})小时|(?:(\\d{1,3})时))?(?:(\\d{1,4})分(?:钟)?)?(?:(\\d{1,2})秒)?");
     static int remainingSeconds(String text) {
         Matcher m=REMAINING.matcher(norm(text));
-        if(!m.find()||(m.group(1)==null&&m.group(2)==null&&m.group(3)==null))return -1;
-        int h=m.group(1)==null?0:Integer.parseInt(m.group(1));
-        int min=m.group(2)==null?0:Integer.parseInt(m.group(2));
-        int sec=m.group(3)==null?0:Integer.parseInt(m.group(3));
-        if(sec>=60||(m.group(1)!=null&&min>=60))return -1;
-        return h*3600+min*60+sec;
+        if(!m.find()||(m.group(1)==null&&m.group(2)==null&&m.group(3)==null&&m.group(4)==null&&m.group(5)==null))return -1;
+        int d=m.group(1)==null?0:Integer.parseInt(m.group(1));
+        String hour=m.group(2)!=null?m.group(2):m.group(3);
+        int h=hour==null?0:Integer.parseInt(hour);
+        int min=m.group(4)==null?0:Integer.parseInt(m.group(4));
+        int sec=m.group(5)==null?0:Integer.parseInt(m.group(5));
+        // A partial day/hour read must not be confused with a complete timer.
+        if(m.group(1)!=null&&(hour==null||m.group(4)==null||h>=24))return -1;
+        if(sec>=60||(hour!=null&&min>=60))return -1;
+        return d*86400+h*3600+min*60+sec;
+    }
+    static final String[] MINUTE_CARD_BUTTON={"看广告免费听","看广告，免费听"};
+    private static final Pattern CARD_DWELL=Pattern.compile("^点击后停留(\\d{1,3})秒(?:[+＋](?:30|60)分钟)?$");
+    private static final Pattern CARD_AMOUNT=Pattern.compile("(?:^|秒)[+＋](30|60)分钟$");
+    static int cardDwell(String text){
+        Matcher m=CARD_DWELL.matcher(norm(text));
+        if(!m.matches())return 0;
+        int n=Integer.parseInt(m.group(1));return n>=3&&n<=120?n:0;
+    }
+    static int cardAmount(String text){
+        Matcher m=CARD_AMOUNT.matcher(norm(text));return m.find()?Integer.parseInt(m.group(1)):0;
+    }
+    static boolean minutePanel(String text){
+        String s=norm(text);
+        return contains(s,"看广告免费听")&&contains(s,"看第1个广告")&&contains(s,"看第2个广告");
+    }
+    static boolean minuteUpgradePopup(String text){
+        String s=norm(text);
+        return any(s,"恭喜获得60分钟免费听","恭喜获得60分免费听")&&contains(s,"已到账")&&any(s,"升级90分钟免费听","看视频得更多");
     }
     static boolean puzzleDailyLimit(String s){
         return any(s,"今日拼图次数已用完","今日拼图次数已达上限","今日已完成2次拼图","今日拼图已完成2次",
-            "拼图今日已达上限","今日拼图剩余0次","今日拼图已达上限");
+            "拼图今日已达上限","今日拼图剩余0次","今日拼图已达上限","已全部点亮明天再来");
     }
     static boolean minuteDailyLimit(String s){
         return any(s,"30分钟领取次数已用完","30分钟免费听次数已达上限","今日30分钟领取已达上限",
@@ -77,7 +100,7 @@ final class Rules {
         return any(joined,"恭喜您已成功解锁拼图","恭喜你已成功解锁拼图","已成功解锁拼图");
     }
     static boolean goal(String joined) {
-        if (any(joined,"已获得24小时免费听","已领取24小时免费听","已解锁24小时免费听","拼图已全部完成","拼图全部解锁","今日拼图已完成","今日拼图次数已用完")) return true;
+        if (puzzleDailyLimit(joined)||any(joined,"已获得24小时免费听","已领取24小时免费听","已解锁24小时免费听","拼图已全部完成","拼图全部解锁","今日拼图已完成","今日拼图次数已用完")) return true;
         Matcher m = DURATION.matcher(joined);
         return puzzlePage(joined) && m.find() && Integer.parseInt(m.group(1)) >= 23;
     }
