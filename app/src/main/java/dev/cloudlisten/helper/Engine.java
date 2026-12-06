@@ -62,6 +62,10 @@ final class Engine {
         launchPromptActive=false;go(State.NAVIGATE,now,"自动进入网易云免费听页面");
     }
     boolean active() { return state != State.IDLE && state != State.DONE && state != State.PAUSED; }
+    void invalidateObservation(long now){
+        // A gap in observation is not ad viewing time or a reward receipt.
+        externalSince=0;lastTick=now;clearCandidate();
+    }
     void stop(long now,String reason) { go(State.PAUSED,now,reason); }
     private void go(State s,long now,String m) { state=s; entered=now; message=m; }
     private Action halt(long now,String m) { stop(now,m); return Action.STOP; }

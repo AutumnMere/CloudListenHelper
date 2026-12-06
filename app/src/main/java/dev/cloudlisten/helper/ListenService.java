@@ -38,6 +38,11 @@ public final class ListenService extends AccessibilityService {
     private static ListenService connected;
     private final Handler handler=new Handler(Looper.getMainLooper());
     private Engine engine=new Engine(8);
+    private final InterruptGuard interruptGuard=new InterruptGuard();
+    private long lastHeartbeat,lastAccessCheck,nullRootSince=-1;
+    private int accessSetting=-1;
+    private String lastCheckpoint="";
+    private boolean unbinding;
     private TextRecognizer recognizer;
     private OcrFrame ocr, previousOcr;
     private boolean ocrBusy, allowOcr;
@@ -62,18 +67,51 @@ public final class ListenService extends AccessibilityService {
     boolean running() {return engine.active();}
     private long now(){return SystemClock.elapsedRealtime();}
 
-    @Override protected void onServiceConnected() {super.onServiceConnected();connected=this;wm=(WindowManager)getSystemService(WINDOW_SERVICE);}
-    @Override public boolean onUnbind(Intent intent){stop("无障碍服务已断开");if(connected==this)connected=null;return super.onUnbind(intent);}
-    @Override public void onInterrupt(){stop("系统中断了无障碍任务");}
-    @Override public void onDestroy(){stop("服务已关闭");if(recognizer!=null){recognizer.close();recognizer=null;}if(connected==this)connected=null;super.onDestroy();}
+    @Override protected void onServiceConnected() {
+        super.onServiceConnected();connected=this;wm=(WindowManager)getSystemService(WINDOW_SERVICE);
+        unbinding=false;interruptGuard.reset();accessSetting=AccessDiagnostics.configured(this);
+        lastAccessCheck=now();nullRootSince=-1;
+        // Reconnection after a real service disconnect never restarts an ad.
+        status="服务已连接，请手动开始任务";
+        AccessDiagnostics.record(this,"onServiceConnected","",engine.state.name(),
+            AccessDiagnostics.rounds(this),AccessDiagnostics.pieces(this),AccessDiagnostics.minutes(this),false);
+    }
+    @Override public boolean onUnbind(Intent intent){
+        unbinding=true;stop("onUnbind：系统已断开无障碍服务，请重新检查授权");
+        if(connected==this)connected=null;return super.onUnbind(intent);
+    }
+    @Override public void onInterrupt(){
+        if(!engine.active())return;
+        long t=now();generation++;ocr=null;previousOcr=null;engine.invalidateObservation(t);
+        if(!interruptGuard.interrupt(t)){stop("onInterrupt：系统连续中断，已停止任务");return;}
+        accessSetting=AccessDiagnostics.configured(this);lastAccessCheck=t;
+        if(accessSetting==0){stop("onInterrupt：系统无障碍授权已关闭");return;}
+        status="系统短暂中断，等待授权和窗口恢复";
+        if(overlayStatus!=null)overlayStatus.setText(status);
+        AccessDiagnostics.record(this,"onInterrupt：暂停观察",observedPackage,engine.state.name(),engine.rounds,engine.pieces,engine.earnedMinutes,true);
+    }
+    @Override public void onDestroy(){
+        if(!unbinding&&engine.active())stop("onDestroy：服务进程被停止");
+        else {handler.removeCallbacks(loop);generation++;hideOverlay();}
+        if(recognizer!=null){recognizer.close();recognizer=null;}
+        if(connected==this)connected=null;super.onDestroy();
+    }
 
     boolean startRun(int max,boolean useOcr,Engine.Mode mode){
         if(engine.active())return false;
+        accessSetting=AccessDiagnostics.configured(this);lastAccessCheck=now();
+        if(connected!=this||accessSetting==0){
+            status="无障碍未授权或未连接，请手动恢复";
+            AccessDiagnostics.record(this,status,observedPackage,engine.state.name(),engine.rounds,engine.pieces,engine.earnedMinutes,false);
+            return false;
+        }
+        interruptGuard.reset();nullRootSince=-1;lastCheckpoint="";lastHeartbeat=0;
         allowOcr=useOcr && Build.VERSION.SDK_INT>=30;
         if(allowOcr && recognizer==null){try{recognizer=TextRecognition.getClient(new ChineseTextRecognizerOptions.Builder().build());}catch(RuntimeException e){allowOcr=false;}}
         engine=new Engine(max,mode);generation++;ocr=null;previousOcr=null;confirmed=minuteClaims=attempts=earnedMinutes=0;
         observedWindowId=-1;observedPackage="";stripDirection=0;lastNavigationGesture=0;
         engine.start(now());
+        AccessDiagnostics.record(this,"手动开始任务","",engine.state.name(),0,0,0,true);
         showOverlay();updateStatus();
         if(!engine.active())return false;
         if(!launchMusic()){stop("找不到网易云音乐或无法启动，请确认已安装");return false;}
@@ -82,10 +120,11 @@ public final class ListenService extends AccessibilityService {
     void stop(String message){
         if(engine.active())engine.stop(now(),message);
         status=message;confirmed=engine.pieces;minuteClaims=engine.minuteClaims;earnedMinutes=engine.earnedMinutes;attempts=engine.rounds;
-        generation++;ocr=null;previousOcr=null;handler.removeCallbacks(loop);hideOverlay();
+        generation++;ocr=null;previousOcr=null;interruptGuard.reset();handler.removeCallbacks(loop);hideOverlay();
+        AccessDiagnostics.record(this,message,observedPackage,engine.state.name(),attempts,confirmed,earnedMinutes,false);
     }
     @Override public void onAccessibilityEvent(AccessibilityEvent e){
-        if(!engine.active()||e==null)return;
+        if(!engine.active()||e==null||interruptGuard.pending())return;
         if(e.getEventType()==AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED && e.getPackageName()!=null && Rules.MUSIC.contentEquals(e.getPackageName())){
             // Only exact NetEase reward phrases. Never retain or log notification content.
             for(CharSequence t:e.getText())if(t!=null)engine.toast(Rules.MUSIC,t.toString(),now());
@@ -95,17 +134,47 @@ public final class ListenService extends AccessibilityService {
     }
     private final Runnable loop=new Runnable(){@Override public void run(){
         if(!engine.active())return;
-        try{tick();}catch(RuntimeException ex){stop("界面读取或系统操作失败，已停止");}
+        try{tick();}catch(RuntimeException ex){stop("界面读取或系统操作失败："+ex.getClass().getSimpleName());}
         if(engine.active())handler.postDelayed(this,450);
     }};
     private void tick(){
         PowerManager pm=(PowerManager)getSystemService(POWER_SERVICE);
         KeyguardManager km=(KeyguardManager)getSystemService(KEYGUARD_SERVICE);
         if((pm!=null&&!pm.isInteractive())||(km!=null&&km.isKeyguardLocked())){stop("屏幕关闭或锁定，任务已停止");return;}
+        long time=now();
+        if(time-lastAccessCheck>=1500||interruptGuard.pending()){
+            accessSetting=AccessDiagnostics.configured(this);lastAccessCheck=time;
+        }
+        if(connected!=this||accessSetting==0){stop("系统无障碍授权已关闭或服务已断开，请手动恢复");return;}
         AccessibilityNodeInfo root=taskRoot();
         String pkg=root==null||root.getPackageName()==null?"":root.getPackageName().toString();
-        long time=now();
         int windowId=root==null?-1:root.getWindowId();
+        InterruptGuard.Decision health=interruptGuard.check(time,connected==this,accessSetting,
+            pkg.isEmpty()||Rules.SELF.equals(pkg)||Rules.blockedPackage(pkg)?"":pkg+":"+windowId);
+        if(health==InterruptGuard.Decision.STOP){release(root);stop("无障碍窗口未恢复或系统限制仍在，任务已停止");return;}
+        if(health==InterruptGuard.Decision.WAIT){
+            release(root);engine.invalidateObservation(time);return;
+        }
+        if(health==InterruptGuard.Decision.RECOVERED){
+            engine.invalidateObservation(time);
+            AccessDiagnostics.record(this,"短暂中断后已恢复授权与窗口",pkg,engine.state.name(),engine.rounds,engine.pieces,engine.earnedMinutes,true);
+        }
+        if(pkg.isEmpty()){
+            engine.invalidateObservation(time);
+            if(nullRootSince<0){
+                nullRootSince=time;
+                AccessDiagnostics.record(this,"前台窗口不可读",observedPackage,engine.state.name(),engine.rounds,engine.pieces,engine.earnedMinutes,true);
+            }
+            release(root);
+            if(time-nullRootSince>=12000){stop("前台窗口持续不可读，可能受到系统保护");return;}
+            status="前台窗口暂不可读，暂停操作和计时";
+            if(overlayStatus!=null)overlayStatus.setText(status);
+            return;
+        }
+        if(nullRootSince>=0){
+            nullRootSince=-1;engine.invalidateObservation(time);
+            AccessDiagnostics.record(this,"窗口重新可读",pkg,engine.state.name(),engine.rounds,engine.pieces,engine.earnedMinutes,true);
+        }
         if(windowId!=observedWindowId||!pkg.equals(observedPackage)){
             observedWindowId=windowId;observedPackage=pkg;generation++;ocr=null;previousOcr=null;
         }
@@ -115,7 +184,7 @@ public final class ListenService extends AccessibilityService {
             // Inspect only known system UI surfaces. No external app screenshots,
             // no external app content collection, and no generic permission grants.
             List<Label> dialogLabels=new ArrayList<>();
-            if(root!=null&&trusted)collect(root,dialogLabels,new int[]{0},0);
+            if(root!=null&&trusted)collectLimited(root,dialogLabels,240,85);
             String joined=joined(dialogLabels);
             boolean permission=Rules.permissionPrompt(pkg,joined,trusted);
             boolean prompt=Rules.launchPrompt(pkg,joined,trusted);
@@ -134,7 +203,7 @@ public final class ListenService extends AccessibilityService {
             updateStatus();return;
         }
         List<Label> labels=new ArrayList<>();
-        if(root!=null){collect(root,labels,new int[]{0},0);}
+        if(root!=null){collectLimited(root,labels,850,180);}
         StringBuilder text=new StringBuilder();for(Label l:labels)text.append(l.text).append('\n');
         List<Label> screenLabels=new ArrayList<>(labels);
         OcrFrame frame=ocr;
@@ -204,6 +273,13 @@ public final class ListenService extends AccessibilityService {
     }
     private void updateStatus(){status=engine.message;confirmed=engine.pieces;minuteClaims=engine.minuteClaims;earnedMinutes=engine.earnedMinutes;attempts=engine.rounds;
         if(overlayStatus!=null)overlayStatus.setText("第 "+attempts+" 轮 · 拼图 "+confirmed+" · "+earnedMinutes+"分\n"+status);
+        long t=now();String key=observedPackage+"|"+engine.state+"|"+attempts+"|"+confirmed+"|"+earnedMinutes;
+        if(!key.equals(lastCheckpoint)){
+            lastCheckpoint=key;lastHeartbeat=t;
+            AccessDiagnostics.record(this,engine.active()?"任务状态变化":status,observedPackage,engine.state.name(),attempts,confirmed,earnedMinutes,engine.active());
+        }else if(t-lastHeartbeat>=4000){
+            lastHeartbeat=t;AccessDiagnostics.heartbeat(this,observedPackage,engine.state.name(),attempts,confirmed,earnedMinutes,engine.active());
+        }
         if(!engine.active()) {generation++;ocr=null;previousOcr=null;hideOverlay();}
     }
     private int remainingTime(List<Label> tree,OcrFrame frame){
@@ -256,19 +332,23 @@ public final class ListenService extends AccessibilityService {
     }
     private AccessibilityNodeInfo taskRoot(){
         AccessibilityNodeInfo active=getRootInActiveWindow();
-        // Some OEMs report the underlying app as the active window during an
-        // app-launch dialog. Inspect only active/focused system or music windows.
+        int activeId=active==null?-1:active.getWindowId();
         List<AccessibilityWindowInfo> windows=getWindows();
         if(windows==null)return active;
+        int inspected=0;
         try{
             for(AccessibilityWindowInfo w:windows){
-                if(w==null||(!w.isActive()&&!w.isFocused()))continue;
+                if(w==null||w.getId()==activeId||w.getType()==AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY||
+                    (!w.isActive()&&!w.isFocused())||inspected>=3)continue;
                 AccessibilityNodeInfo n=w.getRoot();
                 if(n==null)continue;
                 String pkg=n.getPackageName()==null?"":n.getPackageName().toString();
                 boolean trusted=trustedDialogHost(pkg);
-                if(!trusted&&!Rules.MUSIC.equals(pkg)){release(n);continue;}
-                List<Label> labels=new ArrayList<>();collect(n,labels,new int[]{0},0);
+                // No duplicate scan of the underlying app. Only inspect
+                // explicitly system-owned or recognized OEM dialog windows.
+                if(!trusted||(w.getType()!=AccessibilityWindowInfo.TYPE_SYSTEM&&!Rules.systemDialogHost(pkg))){release(n);continue;}
+                inspected++;
+                List<Label> labels=new ArrayList<>();collectLimited(n,labels,180,65);
                 String text=joined(labels);
                 if(Rules.launchPrompt(pkg,text,trusted)||Rules.permissionPrompt(pkg,text,trusted)){
                     release(active);return n;
@@ -359,13 +439,24 @@ public final class ListenService extends AccessibilityService {
     }
     private static void release(AccessibilityNodeInfo n){if(n!=null&&Build.VERSION.SDK_INT<33)n.recycle();}
     private static void collect(AccessibilityNodeInfo n,List<Label> out,int[] visited,int depth){
-        if(n==null||depth>40||visited[0]++>1800)return;
+        collectBudget(n,out,visited,depth,550,SystemClock.uptimeMillis()+150);
+    }
+    private static void collectLimited(AccessibilityNodeInfo n,List<Label> out,int maxNodes,long millis){
+        collectBudget(n,out,new int[]{0},0,maxNodes,SystemClock.uptimeMillis()+millis);
+    }
+    private static void collectBudget(AccessibilityNodeInfo n,List<Label> out,int[] visited,int depth,int maxNodes,long deadline){
+        if(n==null||depth>32||visited[0]++>=maxNodes||SystemClock.uptimeMillis()>=deadline)return;
         if(n.isVisibleToUser()){
             Rect r=new Rect();n.getBoundsInScreen(r);
-            if(n.getText()!=null&&!n.getText().toString().trim().isEmpty())out.add(new Label(n.getText().toString(),r,false));
-            if(n.getContentDescription()!=null&&!n.getContentDescription().toString().trim().isEmpty())out.add(new Label(n.getContentDescription().toString(),r,false));
+            CharSequence t=n.getText(),d=n.getContentDescription();
+            if(t!=null&&t.length()>0)out.add(new Label(t.toString(),r,false));
+            if(d!=null&&d.length()>0)out.add(new Label(d.toString(),r,false));
         }
-        for(int i=0;i<n.getChildCount()&&visited[0]<=1800;i++){AccessibilityNodeInfo child=n.getChild(i);try{collect(child,out,visited,depth+1);}finally{release(child);}}
+        int count=n.getChildCount();
+        for(int i=0;i<count&&visited[0]<maxNodes&&SystemClock.uptimeMillis()<deadline;i++){
+            AccessibilityNodeInfo child=n.getChild(i);
+            try{collectBudget(child,out,visited,depth+1,maxNodes,deadline);}finally{release(child);}
+        }
     }
     private static Label find(List<Label> labels,String[] choices){
         // Prefer explicit text over OCR; multiple different targets are treated as ambiguous.
@@ -421,19 +512,19 @@ public final class ListenService extends AccessibilityService {
         return false;
     }
     private void capture(){
-        if(Build.VERSION.SDK_INT<30||recognizer==null||!stillMusic())return;
+        if(Build.VERSION.SDK_INT<30||recognizer==null||interruptGuard.pending()||!stillMusic())return;
         final long token=generation;lastCapture=now();final long captured=lastCapture;ocrBusy=true;
         try{takeScreenshot(Display.DEFAULT_DISPLAY,getMainExecutor(),new TakeScreenshotCallback(){
             @Override public void onSuccess(ScreenshotResult result){
                 HardwareBuffer buffer=result.getHardwareBuffer();Bitmap copy=null;
-                try{if(token!=generation||!engine.active()||!stillMusic())return;
+                try{if(token!=generation||!engine.active()||interruptGuard.pending()||!stillMusic())return;
                     Bitmap hw=Bitmap.wrapHardwareBuffer(buffer,result.getColorSpace());
                     if(hw==null)return;try{copy=hw.copy(Bitmap.Config.ARGB_8888,false);}finally{hw.recycle();}
                 }catch(RuntimeException ex){if(copy!=null){copy.recycle();copy=null;}}finally{buffer.close();if(copy==null)ocrBusy=false;}
                 if(copy==null)return;
                 final Bitmap bitmap=copy;
                 try{recognizer.process(InputImage.fromBitmap(bitmap,0)).addOnSuccessListener(vision->{
-                    if(token!=generation||!engine.active()||!stillMusic())return;
+                    if(token!=generation||!engine.active()||interruptGuard.pending()||!stillMusic())return;
                     List<Label> labels=new ArrayList<>();
                     Rect excluded=new Rect();
                     if(overlay!=null){int[] position=new int[2];overlay.getLocationOnScreen(position);excluded.set(position[0],position[1],position[0]+overlay.getWidth(),position[1]+overlay.getHeight());}
