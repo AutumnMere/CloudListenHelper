@@ -20,6 +20,29 @@ import java.util.Locale;
 final class AccessDiagnostics {
     private static final String STORE="access_diagnostics";
     private static SharedPreferences prefs(Context c){return c.getSharedPreferences(STORE,Context.MODE_PRIVATE);}
+    private static long boot(Context c){
+        try{return Settings.Global.getInt(c.getContentResolver(),Settings.Global.BOOT_COUNT,-1);}
+        catch(RuntimeException ignored){return -1;}
+    }
+    static void saveProgress(Context c,Progress p){
+        SharedPreferences sp=prefs(c);
+        String old=sp.getString("progress",null);
+        long boot=boot(c);
+        if(p==null||boot<0){
+            if(old!=null)clearProgress(c);
+            return;
+        }
+        String encoded=p.encode(boot);
+        if(!encoded.equals(old))sp.edit().putString("progress",encoded).apply();
+    }
+    static Progress progress(Context c){
+        String value=prefs(c).getString("progress",null);
+        if(value==null)return null;
+        Progress p=Progress.decode(value,boot(c),android.os.SystemClock.elapsedRealtime());
+        if(p==null)clearProgress(c);
+        return p;
+    }
+    static void clearProgress(Context c){prefs(c).edit().remove("progress").apply();}
     static int configured(Context c){
         ComponentName self=new ComponentName(c,ListenService.class);
         try{
@@ -53,9 +76,10 @@ final class AccessDiagnostics {
     static void record(Context c,String event,String pkg,String state,int rounds,int pieces,int minutes,boolean active){
         SharedPreferences sp=prefs(c);
         long time=System.currentTimeMillis();
+        pkg=DiagnosticPrivacy.label(pkg);
         String line=clock(time)+" | "+safe(event,150)+" | "+safe(pkg,100)+" | "+safe(state,40)
             +" | "+accessLabel(configured(c))+" | "+rounds+"轮/"+pieces+"块/"+minutes+"分";
-        String history=sp.getString("history","");
+        String history=DiagnosticPrivacy.history(sp.getString("history",""));
         String[] lines=(history+"\n"+line).trim().split("\n");
         StringBuilder limited=new StringBuilder();
         for(int i=Math.max(0,lines.length-14);i<lines.length;i++){
@@ -68,7 +92,7 @@ final class AccessDiagnostics {
             .putBoolean("active",active).putLong("last_time",time).putInt("pid",Process.myPid()).apply();
     }
     static void heartbeat(Context c,String pkg,String state,int rounds,int pieces,int minutes,boolean active){
-        prefs(c).edit().putString("package",safe(pkg,100)).putString("state",safe(state,40))
+        prefs(c).edit().putString("package",DiagnosticPrivacy.label(pkg)).putString("state",safe(state,40))
             .putInt("rounds",rounds).putInt("pieces",pieces).putInt("minutes",minutes)
             .putBoolean("active",active).putLong("last_time",System.currentTimeMillis())
             .putInt("pid",Process.myPid()).apply();
@@ -78,7 +102,7 @@ final class AccessDiagnostics {
         long time=sp.getLong("last_time",0);
         if(time==0)return "还没有任务诊断记录";
         return clock(time)+" · "+sp.getString("event","")
-            +"\n最后前台应用："+sp.getString("package","未知")
+            +"\n最后前台应用："+DiagnosticPrivacy.label(sp.getString("package","未知"))
             +"\n任务阶段："+sp.getString("state","未知")+" · 已确认 "
             +sp.getInt("pieces",0)+"块 / "+sp.getInt("minutes",0)+"分钟";
     }
@@ -87,7 +111,7 @@ final class AccessDiagnostics {
     static int rounds(Context c){return prefs(c).getInt("rounds",0);}
     static String report(Context c,boolean connected){
         SharedPreferences sp=prefs(c);
-        StringBuilder b=new StringBuilder("云听助手 v0.1.7 中断诊断\n");
+        StringBuilder b=new StringBuilder("云听助手 v0.1.9 中断诊断\n");
         b.append("Android ").append(Build.VERSION.RELEASE).append(" / SDK ").append(Build.VERSION.SDK_INT)
             .append(" / ").append(Build.MANUFACTURER).append('\n')
             .append("当前授权：").append(accessLabel(configured(c))).append('\n')
@@ -112,7 +136,7 @@ final class AccessDiagnostics {
                 }
             }catch(RuntimeException ignored){}
         }
-        b.append("\n最近服务事件（仅本机保存）：\n").append(sp.getString("history","无"));
+        b.append("\n最近服务事件（仅本机保存）：\n").append(DiagnosticPrivacy.history(sp.getString("history","")));
         return b.toString();
     }
 }

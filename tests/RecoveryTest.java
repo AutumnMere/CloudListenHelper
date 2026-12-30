@@ -31,7 +31,7 @@ public final class RecoveryTest {
         eq(e.tick(home(),2000),OPEN_HOME,"navigate home");eq(e.tick(strip(),3000),NONE,"cooldown");
         eq(e.tick(strip(),6000),REVEAL_TAB,"reveal header");eq(e.tick(tab(),10000),OPEN_TAB,"open free tab");
         eq(e.tick(tab(),14000),OPEN_TAB,"retry if tap didn't navigate");eq(e.tick(EngineTest.page(),15000),OPEN_AD,"enter puzzle");
-        e=ad();Engine.Screen launch=screen(OS,"是否允许打开其他应用？ 允许打开",false,false,false,true,false);
+        e=ad();Engine.Screen launch=screen(OS,"网易云音乐想要打开淘宝 允许打开",false,false,false,true,false);
         eq(e.tick(launch,2500),CONFIRM_LAUNCH,"authorized app launch");eq(e.tick(launch,3000),NONE,"debounce");
         eq(e.tick(external(BROWSER),3500),NONE,"external browser");eq(e.tick(external(TAO),4000),NONE,"landing app chain");
         eq(e.state,EXTERNAL,"chain is not a failure");

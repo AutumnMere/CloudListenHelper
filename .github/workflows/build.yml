@@ -1,4 +1,4 @@
-name: Android debug APK
+name: Android preview APK
 on:
   workflow_dispatch:
   push:
@@ -9,10 +9,10 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -30,28 +30,52 @@ jobs:
           test -x "$ANDROID_HOME/build-tools/35.0.0/apksigner"
       - name: Test decision engine
         run: bash scripts/test.sh
-      - name: Build APK
-        run: gradle --no-daemon :app:assembleDebug
-      - name: Verify APK signature
-        run: '"$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose app/build/outputs/apk/debug/app-debug.apk'
+      - name: Build non-debuggable preview
+        run: gradle --no-daemon :app:assemblePreview
+      - name: Verify signature and packaged manifest
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          apk=app/build/outputs/apk/preview/app-preview.apk
+          "$tools/apksigner" verify --verbose --print-certs "$apk"
+          "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging"
+          "$tools/aapt" dump permissions "$apk" > "$RUNNER_TEMP/permissions"
+          grep -F "package: name='dev.cloudlisten.helper'" "$RUNNER_TEMP/badging"
+          if grep -F 'application-debuggable' "$RUNNER_TEMP/badging"; then exit 1; fi
+          if grep -E "android\.permission\.(INTERNET|ACCESS_NETWORK_STATE|WRITE_SECURE_SETTINGS|SYSTEM_ALERT_WINDOW|QUERY_ALL_PACKAGES|REQUEST_INSTALL_PACKAGES)" "$RUNNER_TEMP/permissions"; then exit 1; fi
+          version=$(sed -n "s/^package: .*versionName='\([^']*\)'.*/\1/p" "$RUNNER_TEMP/badging")
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          mkdir -p dist
+          cp "$apk" "dist/CloudListenHelper-v$version.apk"
+          sha256sum "dist/CloudListenHelper-v$version.apk"
       - uses: actions/upload-artifact@v4
         with:
-          name: cloudlisten-helper-0.1.7-debug
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: verified-preview
+          path: dist/CloudListenHelper-v*.apk
           if-no-files-found: error
-      - name: Publish versioned APK release
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+  publish:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Publish the verified package from this run
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          version=$(sed -n "s/.*versionName '\([^']*\)'.*/\1/p" app/build.gradle)
-          test -n "$version"
-          tag="v$version"
-          file="CloudListenHelper-$tag.apk"
-          cp app/build/outputs/apk/debug/app-debug.apk "$file"
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" "$file" --clobber
-          else
-            gh release create "$tag" "$file" --target "$GITHUB_SHA" --title "云听助手 $tag" --notes "Android 开发预览版，调试签名；未完成全机型真机验证。请遵守网易云活动规则。仅处理真实奖励，不自动授权隐私权限。" --prerelease
+          set -euo pipefail
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name verified-preview
+          files=(CloudListenHelper-v*.apk)
+          [[ ${#files[@]} == 1 && -f "${files[0]}" ]]
+          file="${files[0]}"
+          [[ "$file" =~ ^CloudListenHelper-(v[0-9]+\.[0-9]+\.[0-9]+)\.apk$ ]]
+          tag="${BASH_REMATCH[1]}"
+          sha256sum "$file"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $tag already exists. Keeping its original APK."
+            exit 0
           fi
-          gh release view "$tag" --json url,assets
+          gh release create "$tag" "$file" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "云听助手 $tag" --notes "减少跨应用无障碍访问，识别京东二次网页跳转，支持重新授权后手动继续。可在任务设置中选择避开京东跳转。预览版关闭调试，使用测试签名，尚未在 vivo 真机验证。请遵守活动规则。" --prerelease
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json url,assets

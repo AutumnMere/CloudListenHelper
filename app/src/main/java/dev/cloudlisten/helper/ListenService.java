@@ -21,8 +21,6 @@ import android.view.Gravity;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
-import android.view.accessibility.AccessibilityWindowInfo;
-import android.content.pm.ApplicationInfo;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -42,7 +40,7 @@ public final class ListenService extends AccessibilityService {
     private long lastHeartbeat,lastAccessCheck,nullRootSince=-1;
     private int accessSetting=-1;
     private String lastCheckpoint="";
-    private boolean unbinding;
+    private boolean unbinding,avoidJD,overlayUnavailable;
     private TextRecognizer recognizer;
     private OcrFrame ocr, previousOcr;
     private boolean ocrBusy, allowOcr;
@@ -77,30 +75,40 @@ public final class ListenService extends AccessibilityService {
             AccessDiagnostics.rounds(this),AccessDiagnostics.pieces(this),AccessDiagnostics.minutes(this),false);
     }
     @Override public boolean onUnbind(Intent intent){
-        unbinding=true;stop("onUnbind：系统已断开无障碍服务，请重新检查授权");
+        unbinding=true;
+        if(engine.active())disconnect("onUnbind · 服务解绑，请检查无障碍开关");
+        else{
+            handler.removeCallbacks(loop);generation++;hideOverlay();
+            AccessDiagnostics.record(this,"onUnbind · 服务解绑，当前没有运行中的任务","",engine.state.name(),
+                    AccessDiagnostics.rounds(this),AccessDiagnostics.pieces(this),AccessDiagnostics.minutes(this),false);
+        }
         if(connected==this)connected=null;return super.onUnbind(intent);
     }
     @Override public void onInterrupt(){
         if(!engine.active())return;
         long t=now();generation++;ocr=null;previousOcr=null;engine.invalidateObservation(t);
-        if(!interruptGuard.interrupt(t)){stop("onInterrupt：系统连续中断，已停止任务");return;}
+        if(!interruptGuard.interrupt(t)){disconnect("onInterrupt · 系统连续中断，已暂停任务");return;}
         accessSetting=AccessDiagnostics.configured(this);lastAccessCheck=t;
-        if(accessSetting==0){stop("onInterrupt：系统无障碍授权已关闭");return;}
+        if(accessSetting==0){disconnect("onInterrupt · 无障碍授权已关闭");return;}
         status="系统短暂中断，等待授权和窗口恢复";
-        if(overlayStatus!=null)overlayStatus.setText(status);
+        hideOverlay();
         AccessDiagnostics.record(this,"onInterrupt：暂停观察",observedPackage,engine.state.name(),engine.rounds,engine.pieces,engine.earnedMinutes,true);
     }
     @Override public void onDestroy(){
-        if(!unbinding&&engine.active())stop("onDestroy：服务进程被停止");
+        if(!unbinding&&engine.active())disconnect("onDestroy：服务进程被停止");
         else {handler.removeCallbacks(loop);generation++;hideOverlay();}
         if(recognizer!=null){recognizer.close();recognizer=null;}
         if(connected==this)connected=null;super.onDestroy();
     }
 
-    boolean startRun(int max,boolean useOcr,Engine.Mode mode){
+    boolean startRun(int max,boolean useOcr,Engine.Mode mode,boolean avoid,Progress resume){
+        if(resume!=null){
+            if(!resume.validAt(now())){status="上次进度已过期";return false;}
+            max=resume.max;mode=resume.mode;
+        }
         if(engine.active())return false;
         accessSetting=AccessDiagnostics.configured(this);lastAccessCheck=now();
-        if(connected!=this||accessSetting==0){
+        if(connected!=this||unbinding||accessSetting!=1){
             status="无障碍未授权或未连接，请手动恢复";
             AccessDiagnostics.record(this,status,observedPackage,engine.state.name(),engine.rounds,engine.pieces,engine.earnedMinutes,false);
             return false;
@@ -108,33 +116,56 @@ public final class ListenService extends AccessibilityService {
         interruptGuard.reset();nullRootSince=-1;lastCheckpoint="";lastHeartbeat=0;
         allowOcr=useOcr && Build.VERSION.SDK_INT>=30;
         if(allowOcr && recognizer==null){try{recognizer=TextRecognition.getClient(new ChineseTextRecognizerOptions.Builder().build());}catch(RuntimeException e){allowOcr=false;}}
-        engine=new Engine(max,mode);generation++;ocr=null;previousOcr=null;confirmed=minuteClaims=attempts=earnedMinutes=0;
+        avoidJD=avoid;overlayUnavailable=false;
+        engine=new Engine(max,mode,avoidJD);generation++;ocr=null;previousOcr=null;confirmed=minuteClaims=attempts=earnedMinutes=0;
         observedWindowId=-1;observedPackage="";stripDirection=0;lastNavigationGesture=0;
-        engine.start(now());
-        AccessDiagnostics.record(this,"手动开始任务","",engine.state.name(),0,0,0,true);
-        showOverlay();updateStatus();
+        long t=now();
+        if(resume==null){
+            AccessDiagnostics.clearProgress(this);engine.start(t);
+        }else{
+            if(!resume.validAt(t)){status="上次进度已过期";return false;}
+            engine.resume(resume,t);
+        }
+        AccessDiagnostics.record(this,resume==null?"手动开始任务":"手动继续，重新核对网易云","",engine.state.name(),
+                engine.rounds,engine.pieces,engine.earnedMinutes,true);
+        updateStatus();
         if(!engine.active())return false;
-        if(!launchMusic()){stop("找不到网易云音乐或无法启动，请确认已安装");return false;}
+        if(!launchMusic()){
+            if(resume==null)stop("找不到网易云音乐或无法启动，请确认已安装");
+            else disconnect("暂时无法启动网易云音乐，进度已保留");
+            return false;
+        }
         handler.removeCallbacks(loop);handler.postDelayed(loop,700);return true;
     }
+    private void disconnect(String message){
+        if(engine.active())AccessDiagnostics.saveProgress(this,engine.progress());
+        finishRun(message+" · 中断前 "+engine.state.name());
+    }
     void stop(String message){
+        AccessDiagnostics.clearProgress(this);finishRun(message);
+    }
+    private void finishRun(String message){
         if(engine.active())engine.stop(now(),message);
         status=message;confirmed=engine.pieces;minuteClaims=engine.minuteClaims;earnedMinutes=engine.earnedMinutes;attempts=engine.rounds;
         generation++;ocr=null;previousOcr=null;interruptGuard.reset();handler.removeCallbacks(loop);hideOverlay();
         AccessDiagnostics.record(this,message,observedPackage,engine.state.name(),attempts,confirmed,earnedMinutes,false);
     }
     @Override public void onAccessibilityEvent(AccessibilityEvent e){
-        if(!engine.active()||e==null||interruptGuard.pending())return;
+        if(!engine.active()||e==null||!authorized())return;
         if(e.getEventType()==AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED && e.getPackageName()!=null && Rules.MUSIC.contentEquals(e.getPackageName())){
             // Only exact NetEase reward phrases. Never retain or log notification content.
-            for(CharSequence t:e.getText())if(t!=null)engine.toast(Rules.MUSIC,t.toString(),now());
+            int previous=engine.pieces;
+            // Exclude ordinary status-bar notifications (for example chat messages).
+            if(e.getParcelableData() instanceof android.app.Notification)return;
+            for(CharSequence t:e.getText())if(t!=null&&t.length()<=160)engine.toast(Rules.MUSIC,t.toString(),now());
+            if(previous!=engine.pieces)updateStatus();
         }
-        // Our status overlay can emit frequent window/content events. Only the
-        // active window identity observed in tick() invalidates screenshot matches.
     }
     private final Runnable loop=new Runnable(){@Override public void run(){
         if(!engine.active())return;
-        try{tick();}catch(RuntimeException ex){stop("界面读取或系统操作失败："+ex.getClass().getSimpleName());}
+        try{tick();}
+        catch(SecurityException ex){disconnect("系统限制了服务操作，已暂停");}
+        catch(RuntimeException ex){disconnect("界面读取或系统操作失败 · "+ex.getClass().getSimpleName());}
         if(engine.active())handler.postDelayed(this,450);
     }};
     private void tick(){
@@ -142,16 +173,19 @@ public final class ListenService extends AccessibilityService {
         KeyguardManager km=(KeyguardManager)getSystemService(KEYGUARD_SERVICE);
         if((pm!=null&&!pm.isInteractive())||(km!=null&&km.isKeyguardLocked())){stop("屏幕关闭或锁定，任务已停止");return;}
         long time=now();
-        if(time-lastAccessCheck>=1500||interruptGuard.pending()){
+        if(time-lastAccessCheck>=450||interruptGuard.pending()){
             accessSetting=AccessDiagnostics.configured(this);lastAccessCheck=time;
         }
-        if(connected!=this||accessSetting==0){stop("系统无障碍授权已关闭或服务已断开，请手动恢复");return;}
+        if(connected!=this||unbinding||accessSetting==0||accessSetting<0&&!interruptGuard.pending()){
+            disconnect(accessSetting==0?"无障碍授权已关闭":"服务未连接或无法核实授权");return;
+        }
         AccessibilityNodeInfo root=taskRoot();
         String pkg=root==null||root.getPackageName()==null?"":root.getPackageName().toString();
         int windowId=root==null?-1:root.getWindowId();
+        if(!Rules.MUSIC.equals(pkg)||interruptGuard.pending())hideOverlay();
         InterruptGuard.Decision health=interruptGuard.check(time,connected==this,accessSetting,
             pkg.isEmpty()||Rules.SELF.equals(pkg)||Rules.blockedPackage(pkg)?"":pkg+":"+windowId);
-        if(health==InterruptGuard.Decision.STOP){release(root);stop("无障碍窗口未恢复或系统限制仍在，任务已停止");return;}
+        if(health==InterruptGuard.Decision.STOP){release(root);disconnect("无障碍窗口未恢复或系统限制仍在");return;}
         if(health==InterruptGuard.Decision.WAIT){
             release(root);engine.invalidateObservation(time);return;
         }
@@ -162,11 +196,11 @@ public final class ListenService extends AccessibilityService {
         if(pkg.isEmpty()){
             engine.invalidateObservation(time);
             if(nullRootSince<0){
-                nullRootSince=time;
+                generation++;ocr=null;previousOcr=null;nullRootSince=time;
                 AccessDiagnostics.record(this,"前台窗口不可读",observedPackage,engine.state.name(),engine.rounds,engine.pieces,engine.earnedMinutes,true);
             }
             release(root);
-            if(time-nullRootSince>=12000){stop("前台窗口持续不可读，可能受到系统保护");return;}
+            if(time-nullRootSince>=12000){disconnect("前台窗口持续不可读，已暂停");return;}
             status="前台窗口暂不可读，暂停操作和计时";
             if(overlayStatus!=null)overlayStatus.setText(status);
             return;
@@ -178,7 +212,15 @@ public final class ListenService extends AccessibilityService {
         if(windowId!=observedWindowId||!pkg.equals(observedPackage)){
             observedWindowId=windowId;observedPackage=pkg;generation++;ocr=null;previousOcr=null;
         }
-        boolean trusted=trustedDialogHost(pkg);
+        // Give priority to the user's stop control. Do not foreground Music
+        // over the assistant while the user is checking or stopping a run.
+        if(Rules.SELF.equals(pkg)){
+            release(root);engine.invalidateObservation(time);
+            if(engine.expired(time)){stop("本次任务已超时");return;}
+            status="正在查看任务，返回原应用后重新计时";
+            return;
+        }
+        boolean trusted=systemDialog(pkg);
         if(!Rules.MUSIC.equals(pkg)){
             ocr=null;previousOcr=null;
             // Inspect only known system UI surfaces. No external app screenshots,
@@ -186,18 +228,18 @@ public final class ListenService extends AccessibilityService {
             List<Label> dialogLabels=new ArrayList<>();
             if(root!=null&&trusted)collectLimited(root,dialogLabels,240,85);
             String joined=joined(dialogLabels);
-            boolean permission=Rules.permissionPrompt(pkg,joined,trusted);
-            boolean prompt=Rules.launchPrompt(pkg,joined,trusted);
-            boolean confirm=prompt&&launchButton(dialogLabels,joined)!=null;
-            // A recognized but inaccessible dialog must pause instead of counting dwell.
-            // A privileged OEM dialog is never an advertising landing app.
-            String enginePkg=trusted&&!Rules.systemDialogHost(pkg)&&(prompt||permission)?"android":pkg;
-            Engine.Screen screen=new Engine.Screen(enginePkg,"",false,false,false,false,false,false,
-                    confirm,permission||(prompt&&!confirm));
+            boolean permission=trusted&&Rules.permissionPrompt(pkg,joined);
+            boolean prompt=trusted&&Rules.launchPrompt(pkg,joined);
+            Engine.Screen screen=new Engine.Screen(pkg,prompt?joined:"",false,false,false,false,false,false,
+                    prompt,permission);
             Engine.Action action=engine.tick(screen,time);
             boolean ok=true;
-            if(action==Engine.Action.RETURN_MUSIC)ok=launchMusic();
-            else if(action==Engine.Action.CONFIRM_LAUNCH)ok=confirmOpenApp(pkg,windowId);
+            if(action==Engine.Action.RETURN_MUSIC){
+                if(!authorized()){release(root);disconnect("返回前服务授权已变化");return;}
+                ok=launchMusic();
+            }
+            else if(action==Engine.Action.CONFIRM_LAUNCH||action==Engine.Action.CANCEL_LAUNCH)
+                ok=handleLaunch(pkg,windowId,joined,action);
             release(root);
             if(!ok)engine.actionFailed(action,time);
             updateStatus();return;
@@ -207,11 +249,20 @@ public final class ListenService extends AccessibilityService {
         StringBuilder text=new StringBuilder();for(Label l:labels)text.append(l.text).append('\n');
         List<Label> screenLabels=new ArrayList<>(labels);
         OcrFrame frame=ocr;
-        if(frame!=null && frame.generation==generation && time-frame.timestamp<=1700){// Require two OCR observations of a target before it becomes clickable.
-            if(previousOcr!=null&&previousOcr.generation==generation&&frame.timestamp-previousOcr.timestamp<=2800){
-                for(Label l:frame.labels)for(Label old:previousOcr.labels)if(Rules.norm(l.text).equals(Rules.norm(old.text))&&Rect.intersects(l.bounds,old.bounds)){screenLabels.add(l);break;}
+        // Only stable OCR evidence enters decisions, including reward text.
+        // Replaying one cached frame on successive polls is not corroboration.
+        boolean pair=frame!=null&&previousOcr!=null&&Rules.ocrPair(time,generation,
+                previousOcr.generation,previousOcr.timestamp,frame.generation,frame.timestamp);
+        if(pair){
+            for(Label l:frame.labels){
+                String key=Rules.norm(l.text);
+                for(Label old:previousOcr.labels){
+                    if(Rect.intersects(l.bounds,old.bounds)&&key.equals(Rules.norm(old.text))){
+                        screenLabels.add(l);text.append(l.text).append('\n');break;
+                    }
+                }
             }
-            for(Label l:frame.labels)text.append(l.text).append('\n');}
+        }
         android.util.DisplayMetrics metrics=screenMetrics();
         List<NavGeometry.Token> tokens=navTokens(screenLabels);
         NavGeometry.Row row=NavGeometry.top(tokens,metrics.widthPixels,metrics.heightPixels);
@@ -223,26 +274,33 @@ public final class ListenService extends AccessibilityService {
         // OCR-only '允许' is never clicked as authorization.
         String treeText=joined(labels);
         boolean prompt=Rules.launchPrompt(pkg,treeText);
-        boolean confirm=prompt&&launchButton(labels,treeText)!=null;
         boolean permission=Rules.permissionPrompt(pkg,treeText);
         boolean entry=find(screenLabels,Rules.ENTRY)!=null;
         boolean minuteEntry=find(screenLabels,Rules.MINUTE_ENTRY)!=null;
-        int remaining=remainingTime(labels,frame);
+        int remaining=remainingTime(labels,pair?frame:null);
         MinuteGeometry.Card minuteCard=Rules.minutePanel(joined)?MinuteGeometry.choose(tokens,metrics.widthPixels,metrics.heightPixels):new MinuteGeometry.Card(0,0,-1);
         int upgradeClose=Rules.minuteUpgradePopup(joined)?MinuteGeometry.upgradeClose(tokens,metrics.widthPixels,metrics.heightPixels):-1;
         boolean tab=find(navTop,TAB)!=null;
         Engine.Screen screen=new Engine.Screen(pkg,text.toString(),
             tab,entry,find(screenLabels,Rules.JUMP)!=null,find(screenLabels,Rules.CLOSE)!=null,
-            find(navBottom,Rules.HOME)!=null,strip!=null,confirm,permission||(prompt&&!confirm),
+            find(navBottom,Rules.HOME)!=null,strip!=null,prompt,permission,
             Rules.wrongDailyPage(joined),tab&&Rules.any(joined,"加载中","正在加载"),minuteEntry,remaining,minuteCard.amount,minuteCard.dwell,minuteCard.button>=0);
         Engine.Action action=engine.tick(screen,time);
+        if(action!=Engine.Action.NONE&&action!=Engine.Action.STOP&&!authorized()){
+            release(root);disconnect("执行前服务授权已变化");return;
+        }
+        // Detach before the tap rather than waiting for the next poll.
+        if(!engine.overlayAllowed(pkg,action)||prompt||permission)hideOverlay();
+        else if(action==Engine.Action.NONE&&overlay==null&&!overlayUnavailable&&stillMusic())showOverlay();
+        if(action==Engine.Action.JUMP||action==Engine.Action.OPEN_AD||action==Engine.Action.OPEN_MINUTE_CARD)
+            AccessDiagnostics.saveProgress(this,engine.progress());
         boolean ok=true;
         switch(action){
             case OPEN_HOME:ok=tapNavigation(find(navBottom,Rules.HOME),windowId);break;
             case REVEAL_TAB:ok=revealTabStrip(strip);break;
             case OPEN_TAB:ok=tapNavigation(find(navTop,TAB),windowId);break;
             case NAV_BACK:ok=stillMusic()&&performGlobalAction(GLOBAL_ACTION_BACK);break;
-            case CONFIRM_LAUNCH:ok=confirmOpenApp(pkg,windowId);break;
+            case CANCEL_LAUNCH: case CONFIRM_LAUNCH:ok=handleLaunch(pkg,windowId,treeText,action);break;
             case OPEN_AD:ok=click(root,screenLabels,Rules.ENTRY);break;
             case OPEN_MINUTES:ok=click(root,screenLabels,Rules.MINUTE_ENTRY);break;
             case OPEN_MINUTE_CARD:ok=minuteCard.button>=0&&Rules.minutePanel(joined)&&tapNavigation(screenLabels.get(minuteCard.button),windowId);break;
@@ -266,26 +324,33 @@ public final class ListenService extends AccessibilityService {
         switch(engine.state){
             case NAVIGATE: case MINUTE_PANEL: return true;
             case LOAD_AD: return true;
-            case RETURN_AD: return true;
+            case CANCELLED_JD: case RECHECK: case RETURN_AD: return true;
             case WAIT_REWARD: case NEXT: case WAIT_JUMP: return true;
             default:return false;
         }
     }
     private void updateStatus(){status=engine.message;confirmed=engine.pieces;minuteClaims=engine.minuteClaims;earnedMinutes=engine.earnedMinutes;attempts=engine.rounds;
-        if(overlayStatus!=null)overlayStatus.setText("第 "+attempts+" 轮 · 拼图 "+confirmed+" · "+earnedMinutes+"分\n"+status);
+        String line="第 "+attempts+" 轮 · 拼图 "+confirmed+" · "+earnedMinutes+"分\n"+status;
+        if(overlayStatus!=null&&!line.contentEquals(overlayStatus.getText()))overlayStatus.setText(line);
         long t=now();String key=observedPackage+"|"+engine.state+"|"+attempts+"|"+confirmed+"|"+earnedMinutes;
         if(!key.equals(lastCheckpoint)){
             lastCheckpoint=key;lastHeartbeat=t;
-            AccessDiagnostics.record(this,engine.active()?"任务状态变化":status,observedPackage,engine.state.name(),attempts,confirmed,earnedMinutes,engine.active());
+            if(engine.active())AccessDiagnostics.saveProgress(this,engine.progress());
+            String event=engine.active()?(Rules.browserPackage(observedPackage)?"浏览器中转，未计停留":
+                    engine.state==Engine.State.CANCELLED_JD?"已取消京东外跳":"任务状态变化"):status;
+            AccessDiagnostics.record(this,event,observedPackage,engine.state.name(),attempts,confirmed,earnedMinutes,engine.active());
         }else if(t-lastHeartbeat>=4000){
             lastHeartbeat=t;AccessDiagnostics.heartbeat(this,observedPackage,engine.state.name(),attempts,confirmed,earnedMinutes,engine.active());
         }
-        if(!engine.active()) {generation++;ocr=null;previousOcr=null;hideOverlay();}
+        if(!engine.active()) {AccessDiagnostics.clearProgress(this);generation++;ocr=null;previousOcr=null;hideOverlay();}
     }
     private int remainingTime(List<Label> tree,OcrFrame frame){
         int result=readTimer(tree);
         if(result>=0)return result;
-        if(frame!=null&&frame.generation==generation&&now()-frame.timestamp<=1700)return readTimer(frame.labels);
+        if(frame!=null&&previousOcr!=null){
+            int first=readTimer(previousOcr.labels),second=readTimer(frame.labels);
+            if(first>=0&&second>=0&&Math.abs(first-second)<=65)return second;
+        }
         return -1;
     }
     private int readTimer(List<Label> labels){
@@ -313,52 +378,38 @@ public final class ListenService extends AccessibilityService {
         }
         return Rules.remainingSeconds(timer.toString());
     }
+    private boolean authorized(){
+        return connected==this&&!unbinding&&!interruptGuard.pending()&&AccessDiagnostics.configured(this)==1;
+    }
     private boolean launchMusic(){
         try{Intent i=getPackageManager().getLaunchIntentForPackage(Rules.MUSIC);if(i==null)return false;i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);startActivity(i);return true;}catch(RuntimeException e){return false;}
     }
-    private boolean stillMusic(){AccessibilityNodeInfo n=getRootInActiveWindow();try{return n!=null&&Rules.MUSIC.contentEquals(n.getPackageName()==null?"":n.getPackageName());}finally{release(n);}}
+    private boolean sameForeground(String pkg,int expectedWindow){
+        AccessibilityNodeInfo n=taskRoot();
+        try{return n!=null&&Rules.sameWindow(pkg,expectedWindow,n.getPackageName(),n.getWindowId());}
+        finally{release(n);}
+    }
+    private boolean stillMusic(){return sameForeground(Rules.MUSIC,observedWindowId);}
     private static String joined(List<Label> labels){
         StringBuilder b=new StringBuilder();for(Label l:labels)b.append(l.text).append('\n');return Rules.norm(b.toString());
     }
-    private boolean trustedDialogHost(String pkg){
-        if(Rules.systemDialogHost(pkg))return true;
-        if(pkg==null||pkg.isEmpty()||Rules.MUSIC.equals(pkg)||Rules.SELF.equals(pkg))return false;
-        // OEM permission controllers can have different package names. Trust
-        // system-installed code only, and require the exact launch dialog below.
+    private boolean systemDialog(String pkg){
+        // Some OS packages display arbitrary notification text. Never treat
+        // that text as a cross-app prompt, or trust an unverified namesake.
+        if(!Rules.systemDialogHost(pkg)||"com.android.systemui".equals(pkg))return false;
+        if("android".equals(pkg))return true;
         try{
-            ApplicationInfo info=getPackageManager().getApplicationInfo(pkg,0);
-            return (info.flags&(ApplicationInfo.FLAG_SYSTEM|ApplicationInfo.FLAG_UPDATED_SYSTEM_APP))!=0;
-        }catch(Exception ignored){return false;}
+            android.content.pm.ApplicationInfo app=getPackageManager().getApplicationInfo(pkg,0);
+            return (app.flags&(android.content.pm.ApplicationInfo.FLAG_SYSTEM
+                    |android.content.pm.ApplicationInfo.FLAG_UPDATED_SYSTEM_APP))!=0;
+        }catch(android.content.pm.PackageManager.NameNotFoundException|SecurityException unavailable){
+            return false;
+        }
     }
     private AccessibilityNodeInfo taskRoot(){
-        AccessibilityNodeInfo active=getRootInActiveWindow();
-        int activeId=active==null?-1:active.getWindowId();
-        List<AccessibilityWindowInfo> windows=getWindows();
-        if(windows==null)return active;
-        int inspected=0;
-        try{
-            for(AccessibilityWindowInfo w:windows){
-                if(w==null||w.getId()==activeId||w.getType()==AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY||
-                    (!w.isActive()&&!w.isFocused())||inspected>=3)continue;
-                AccessibilityNodeInfo n=w.getRoot();
-                if(n==null)continue;
-                String pkg=n.getPackageName()==null?"":n.getPackageName().toString();
-                boolean trusted=trustedDialogHost(pkg);
-                // No duplicate scan of the underlying app. Only inspect
-                // explicitly system-owned or recognized OEM dialog windows.
-                if(!trusted||(w.getType()!=AccessibilityWindowInfo.TYPE_SYSTEM&&!Rules.systemDialogHost(pkg))){release(n);continue;}
-                inspected++;
-                List<Label> labels=new ArrayList<>();collectLimited(n,labels,180,65);
-                String text=joined(labels);
-                if(Rules.launchPrompt(pkg,text,trusted)||Rules.permissionPrompt(pkg,text,trusted)){
-                    release(active);return n;
-                }
-                release(n);
-            }
-        }finally{
-            if(Build.VERSION.SDK_INT<33)for(AccessibilityWindowInfo w:windows)if(w!=null)w.recycle();
-        }
-        return active;
+        // Never inspect a background window under a browser or protected screen.
+        try{return Build.VERSION.SDK_INT>=33?getRootInActiveWindow(0):getRootInActiveWindow();}
+        catch(SecurityException|IllegalStateException ignored){return null;}
     }
     private static Label launchButton(List<Label> labels,String text){
         Label once=find(labels,Rules.OPEN_ONCE);
@@ -368,23 +419,24 @@ public final class ListenService extends AccessibilityService {
         if(Rules.openOncePrompt(text)||Rules.any(text,"始终打开","总是打开","Always open"))return null;
         return find(labels,Rules.LAUNCH_CONFIRM);
     }
-    private boolean confirmOpenApp(String expectedPackage,int expectedWindow){
-        boolean trusted=trustedDialogHost(expectedPackage);
-        if(!Rules.MUSIC.equals(expectedPackage)&&!trusted)return false;
+    private boolean handleLaunch(String pkg,int window,String seen,Engine.Action action){
+        if(!Rules.MUSIC.equals(pkg)&&!systemDialog(pkg))return false;
+        if(!engine.active()||!authorized())return false;
         AccessibilityNodeInfo fresh=taskRoot();
         try{
-            if(fresh==null||fresh.getWindowId()!=expectedWindow||fresh.getPackageName()==null||
-                    !expectedPackage.contentEquals(fresh.getPackageName()))return false;
-            List<Label> labels=new ArrayList<>();collect(fresh,labels,new int[]{0},0);
+            if(fresh==null||fresh.getWindowId()!=window||fresh.getPackageName()==null||
+                    !pkg.contentEquals(fresh.getPackageName()))return false;
+            List<Label> labels=new ArrayList<>();collectLimited(fresh,labels,Rules.MUSIC.equals(pkg)?850:240,150);
             String text=joined(labels);
-            if(!Rules.launchPrompt(expectedPackage,text,trusted)||Rules.permissionPrompt(expectedPackage,text,trusted))return false;
-            Label button=launchButton(labels,text);
-            if(button==null)return false;
-            if(clickNode(fresh,button,new int[]{0},0))return true;
-            // Only the explicitly identified one-time button may use the
-            // coordinate fallback. Never tap a generic system permission.
-            if(!Rules.openOncePrompt(text)||!Rules.exact(button.text,Rules.OPEN_ONCE))return false;
-            return tapPoint(button,expectedPackage,expectedWindow,true);
+            if(!text.equals(seen)||!Rules.launchPrompt(pkg,text)||Rules.permissionPrompt(pkg,text))return false;
+            boolean cancel=action==Engine.Action.CANCEL_LAUNCH;
+            if(cancel){
+                if(!Rules.jdWebPrompt(pkg,text)&&!(avoidJD&&Rules.fromMusic(pkg,text)&&Rules.mentionsJD(text)))return false;
+            }else if(!Rules.autoOpen(pkg,text)||avoidJD&&Rules.mentionsJD(text))return false;
+            Label button=cancel?find(labels,Rules.CANCEL_LAUNCH):launchButton(labels,text);
+            // The dialog can be gone by the time a gesture is dispatched.
+            // Use only a verified node in the original active window.
+            return button!=null&&clickNode(fresh,button,new int[]{0},0,pkg,window,true,SystemClock.uptimeMillis()+150);
         }finally{release(fresh);}
     }
     private android.util.DisplayMetrics screenMetrics(){
@@ -402,13 +454,11 @@ public final class ListenService extends AccessibilityService {
     // Navigation deliberately uses the verified label's own center. A clickable
     // ancestor may span a whole recommendation card or adjacent tab.
     private boolean tapNavigation(Label label,int expectedWindow){
-        return tapPoint(label,Rules.MUSIC,expectedWindow,false);
+        return tapPoint(label,expectedWindow);
     }
-    private boolean tapPoint(Label label,String expectedPackage,int expectedWindow,boolean systemDialog){
+    private boolean tapPoint(Label label,int expectedWindow){
         if(label==null||label.bounds.isEmpty())return false;
-        AccessibilityNodeInfo fresh=systemDialog?taskRoot():getRootInActiveWindow();
-        try{if(fresh==null||fresh.getWindowId()!=expectedWindow||!expectedPackage.contentEquals(fresh.getPackageName()==null?"":fresh.getPackageName()))return false;}
-        finally{release(fresh);}
+        if(!sameForeground(Rules.MUSIC,expectedWindow))return false;
         android.util.DisplayMetrics m=screenMetrics();int x=label.bounds.centerX(),y=label.bounds.centerY();
         if(x<0||x>=m.widthPixels||y<0||y>=m.heightPixels)return false;
         if(overlay!=null){int[] xy=new int[2];overlay.getLocationOnScreen(xy);
@@ -438,19 +488,16 @@ public final class ListenService extends AccessibilityService {
         OcrFrame(long generation,long timestamp,List<Label> labels){this.generation=generation;this.timestamp=timestamp;this.labels=labels;}
     }
     private static void release(AccessibilityNodeInfo n){if(n!=null&&Build.VERSION.SDK_INT<33)n.recycle();}
-    private static void collect(AccessibilityNodeInfo n,List<Label> out,int[] visited,int depth){
-        collectBudget(n,out,visited,depth,550,SystemClock.uptimeMillis()+150);
-    }
     private static void collectLimited(AccessibilityNodeInfo n,List<Label> out,int maxNodes,long millis){
         collectBudget(n,out,new int[]{0},0,maxNodes,SystemClock.uptimeMillis()+millis);
     }
     private static void collectBudget(AccessibilityNodeInfo n,List<Label> out,int[] visited,int depth,int maxNodes,long deadline){
         if(n==null||depth>32||visited[0]++>=maxNodes||SystemClock.uptimeMillis()>=deadline)return;
-        if(n.isVisibleToUser()){
+        if(n.isVisibleToUser()&&!n.isPassword()){
             Rect r=new Rect();n.getBoundsInScreen(r);
             CharSequence t=n.getText(),d=n.getContentDescription();
-            if(t!=null&&t.length()>0)out.add(new Label(t.toString(),r,false));
-            if(d!=null&&d.length()>0)out.add(new Label(d.toString(),r,false));
+            if(t!=null&&t.length()>0&&t.length()<=2048)out.add(new Label(t.toString(),r,false));
+            if(d!=null&&d.length()>0&&d.length()<=2048)out.add(new Label(d.toString(),r,false));
         }
         int count=n.getChildCount();
         for(int i=0;i<count&&visited[0]<maxNodes&&SystemClock.uptimeMillis()<deadline;i++){
@@ -473,10 +520,10 @@ public final class ListenService extends AccessibilityService {
         return null;
     }
     private boolean click(AccessibilityNodeInfo root,List<Label> labels,String[] choices){
-        if(root==null||!stillMusic())return false;
+        if(root==null||root.getWindowId()!=observedWindowId||!stillMusic())return false;
         Label l=find(labels,choices);if(l==null)return false;
         // First use the accessibility action for the exact identified label and a bounded ancestor.
-        if(!l.fromOcr&&clickNode(root,l,new int[]{0},0))return true;
+        if(!l.fromOcr&&clickNode(root,l,new int[]{0},0,Rules.MUSIC,root.getWindowId(),false,SystemClock.uptimeMillis()+160))return true;
         // Screen coordinates are derived from the current matched text, not device-specific presets.
         if(!stillMusic()||l.bounds.isEmpty()||l.bounds.centerX()<0||l.bounds.centerY()<0)return false;
         android.util.DisplayMetrics metrics=screenMetrics();
@@ -488,43 +535,59 @@ public final class ListenService extends AccessibilityService {
             if(controls.contains(l.bounds.centerX(),l.bounds.centerY()))return false;
         }
         Path path=new Path();path.moveTo(l.bounds.centerX(),l.bounds.centerY());
-        return dispatchGesture(new GestureDescription.Builder().addStroke(new GestureDescription.StrokeDescription(path,0,70)).build(),new GestureResultCallback(){@Override public void onCancelled(GestureDescription gesture){if(engine.active())stop("点击手势被系统取消，已暂停");}},handler);
+        if(!authorized()||!stillMusic())return false;
+        final Engine owner=engine;
+        return dispatchGesture(new GestureDescription.Builder().addStroke(new GestureDescription.StrokeDescription(path,0,70)).build(),
+            new GestureResultCallback(){@Override public void onCancelled(GestureDescription gesture){
+                if(engine==owner&&owner.active()&&!interruptGuard.pending()&&stillMusic())
+                    stop("点击手势被系统取消，已暂停");
+            }},handler);
     }
-    private static boolean clickNode(AccessibilityNodeInfo n,Label label,int[] visited,int depth){
-        if(n==null||depth>40||visited[0]++>1800)return false;
+    private boolean clickNode(AccessibilityNodeInfo n,Label label,int[] visited,int depth,
+                              String pkg,int window,boolean dialog,long deadline){
+        if(n==null||depth>32||visited[0]++>=850||SystemClock.uptimeMillis()>=deadline
+                ||!Rules.sameWindow(pkg,window,n.getPackageName(),n.getWindowId()))return false;
         Rect r=new Rect();n.getBoundsInScreen(r);
         String t=n.getText()==null?"":n.getText().toString();String d=n.getContentDescription()==null?"":n.getContentDescription().toString();
         if(n.isVisibleToUser()&&n.isEnabled()&&r.equals(label.bounds)&&(Rules.norm(t).equals(Rules.norm(label.text))||Rules.norm(d).equals(Rules.norm(label.text)))){
-            if(n.isClickable()&&n.performAction(AccessibilityNodeInfo.ACTION_CLICK))return true;
+            if(n.isClickable())return authorized()&&sameForeground(pkg,window)&&n.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+            if(dialog)return false;
             AccessibilityNodeInfo parent=n.getParent();
             for(int i=0;parent!=null&&i<3;i++){
                 AccessibilityNodeInfo next=null;
                 try{Rect p=new Rect();parent.getBoundsInScreen(p);
                     long maxArea=Math.max(1L,(long)r.width()*r.height())*12L;
-                    if((long)p.width()*p.height()>maxArea)return false;
-                    if(parent.isVisibleToUser()&&parent.isEnabled()&&parent.isClickable()&&parent.performAction(AccessibilityNodeInfo.ACTION_CLICK))return true;
+                    if(!Rules.sameWindow(pkg,window,parent.getPackageName(),parent.getWindowId())
+                            ||!p.contains(r)||(long)p.width()*p.height()>maxArea)return false;
+                    if(parent.isVisibleToUser()&&parent.isEnabled()&&parent.isClickable())
+                        return authorized()&&sameForeground(pkg,window)&&parent.performAction(AccessibilityNodeInfo.ACTION_CLICK);
                     next=parent.getParent();
                 }finally{release(parent);}parent=next;
             }
             release(parent);return false;
         }
-        for(int i=0;i<n.getChildCount()&&visited[0]<=1800;i++){AccessibilityNodeInfo child=n.getChild(i);try{if(clickNode(child,label,visited,depth+1))return true;}finally{release(child);}}
+        for(int i=0;i<n.getChildCount()&&visited[0]<850&&SystemClock.uptimeMillis()<deadline;i++){
+            AccessibilityNodeInfo child=n.getChild(i);
+            try{if(clickNode(child,label,visited,depth+1,pkg,window,dialog,deadline))return true;}
+            finally{release(child);}
+        }
         return false;
     }
     private void capture(){
-        if(Build.VERSION.SDK_INT<30||recognizer==null||interruptGuard.pending()||!stillMusic())return;
+        if(Build.VERSION.SDK_INT<30||recognizer==null||!authorized()||!stillMusic())return;
         final long token=generation;lastCapture=now();final long captured=lastCapture;ocrBusy=true;
-        try{takeScreenshot(Display.DEFAULT_DISPLAY,getMainExecutor(),new TakeScreenshotCallback(){
+        final int window=observedWindowId;
+        try{TakeScreenshotCallback cb=new TakeScreenshotCallback(){
             @Override public void onSuccess(ScreenshotResult result){
                 HardwareBuffer buffer=result.getHardwareBuffer();Bitmap copy=null;
-                try{if(token!=generation||!engine.active()||interruptGuard.pending()||!stillMusic())return;
+                try{if(token!=generation||!engine.active()||!authorized()||!stillMusic())return;
                     Bitmap hw=Bitmap.wrapHardwareBuffer(buffer,result.getColorSpace());
                     if(hw==null)return;try{copy=hw.copy(Bitmap.Config.ARGB_8888,false);}finally{hw.recycle();}
                 }catch(RuntimeException ex){if(copy!=null){copy.recycle();copy=null;}}finally{buffer.close();if(copy==null)ocrBusy=false;}
                 if(copy==null)return;
                 final Bitmap bitmap=copy;
                 try{recognizer.process(InputImage.fromBitmap(bitmap,0)).addOnSuccessListener(vision->{
-                    if(token!=generation||!engine.active()||interruptGuard.pending()||!stillMusic())return;
+                    if(token!=generation||!engine.active()||!authorized()||!stillMusic())return;
                     List<Label> labels=new ArrayList<>();
                     Rect excluded=new Rect();
                     if(overlay!=null){int[] position=new int[2];overlay.getLocationOnScreen(position);excluded.set(position[0],position[1],position[0]+overlay.getWidth(),position[1]+overlay.getHeight());}
@@ -568,7 +631,10 @@ public final class ListenService extends AccessibilityService {
                 }).addOnCompleteListener(task->{bitmap.recycle();ocrBusy=false;});}catch(RuntimeException e){bitmap.recycle();ocrBusy=false;}
             }
             @Override public void onFailure(int code){ocrBusy=false;}
-        });}catch(RuntimeException e){ocrBusy=false;}
+        };
+        if(Build.VERSION.SDK_INT>=34)takeScreenshotOfWindow(window,getMainExecutor(),cb);
+        else takeScreenshot(Display.DEFAULT_DISPLAY,getMainExecutor(),cb);
+        }catch(RuntimeException e){ocrBusy=false;}
     }
     private int dp(float x){return (int)(x*getResources().getDisplayMetrics().density+.5f);}
     private void showOverlay(){
@@ -579,7 +645,11 @@ public final class ListenService extends AccessibilityService {
         Button stop=new Button(this);stop.setText("停止");stop.setTextSize(12);stop.setTextColor(Color.WHITE);stop.setAllCaps(false);GradientDrawable red=new GradientDrawable();red.setColor(0xFFC12D3E);red.setCornerRadius(dp(12));stop.setBackground(red);stop.setOnClickListener(v->stop("已手动停止"));overlay.addView(stop,new LinearLayout.LayoutParams(dp(52),dp(38)));
         WindowManager.LayoutParams p=new WindowManager.LayoutParams(-2,-2,WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE|WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,PixelFormat.TRANSLUCENT);p.gravity=Gravity.START|Gravity.CENTER_VERTICAL;p.x=dp(4);p.y=dp(95);
         overlayStatus.setOnTouchListener(new android.view.View.OnTouchListener(){float startX,startY;int oldX,oldY; public boolean onTouch(android.view.View v,android.view.MotionEvent e){switch(e.getActionMasked()){case android.view.MotionEvent.ACTION_DOWN:startX=e.getRawX();startY=e.getRawY();oldX=p.x;oldY=p.y;return true;case android.view.MotionEvent.ACTION_MOVE:p.x=Math.max(0,oldX+(int)(e.getRawX()-startX));p.y=oldY+(int)(e.getRawY()-startY);try{wm.updateViewLayout(overlay,p);}catch(RuntimeException ignored){}return true;case android.view.MotionEvent.ACTION_UP:case android.view.MotionEvent.ACTION_CANCEL:return true;default:return false;}}});
-        try{wm.addView(overlay,p);}catch(RuntimeException e){overlay=null;overlayStatus=null;engine.stop(now(),"无法显示停止控制，任务未启动");}
+        try{wm.addView(overlay,p);}catch(RuntimeException e){
+            overlay=null;overlayStatus=null;overlayUnavailable=true;
+            AccessDiagnostics.record(this,"悬浮条不可用，可从助手停止任务",observedPackage,engine.state.name(),
+                    engine.rounds,engine.pieces,engine.earnedMinutes,true);
+        }
     }
-    private void hideOverlay(){if(overlay!=null){try{wm.removeView(overlay);}catch(RuntimeException ignored){}overlay=null;overlayStatus=null;}}
+    private void hideOverlay(){if(overlay!=null){try{wm.removeViewImmediate(overlay);}catch(RuntimeException ignored){}overlay=null;overlayStatus=null;}}
 }
