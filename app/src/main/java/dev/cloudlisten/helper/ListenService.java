@@ -52,9 +52,7 @@ public final class ListenService extends AccessibilityService {
     private int confirmed, minuteClaims, attempts, earnedMinutes;
     private int observedWindowId=-1;
     private String observedPackage="";
-    private int stripDirection;
-    private long lastNavigationGesture;
-    private static final String[] TAB=Rules.TAB;
+    private final NavigationProbe navigation=new NavigationProbe();
 
     static ListenService current() { return connected; }
     String status() {return status;}
@@ -118,7 +116,7 @@ public final class ListenService extends AccessibilityService {
         if(allowOcr && recognizer==null){try{recognizer=TextRecognition.getClient(new ChineseTextRecognizerOptions.Builder().build());}catch(RuntimeException e){allowOcr=false;}}
         avoidJD=avoid;overlayUnavailable=false;
         engine=new Engine(max,mode,avoidJD);generation++;ocr=null;previousOcr=null;confirmed=minuteClaims=attempts=earnedMinutes=0;
-        observedWindowId=-1;observedPackage="";stripDirection=0;lastNavigationGesture=0;
+        observedWindowId=-1;observedPackage="";
         long t=now();
         if(resume==null){
             AccessDiagnostics.clearProgress(this);engine.start(t);
@@ -265,10 +263,11 @@ public final class ListenService extends AccessibilityService {
         }
         android.util.DisplayMetrics metrics=screenMetrics();
         List<NavGeometry.Token> tokens=navTokens(screenLabels);
-        NavGeometry.Row row=NavGeometry.top(tokens,metrics.widthPixels,metrics.heightPixels);
-        List<Label> navTop=row==null?new ArrayList<>():selectLabels(screenLabels,row.targets);
-        List<Label> navBottom=selectLabels(screenLabels,NavGeometry.home(tokens,metrics.widthPixels,metrics.heightPixels));
-        Rect strip=row==null?null:new Rect(row.left,row.y-row.tolerance,row.right,row.y+row.tolerance);
+        NavigationProbe.Result nav=engine.state==Engine.State.NAVIGATE?
+                navigation.inspect(tokens,metrics.widthPixels,metrics.heightPixels,generation,time,allowOcr,
+                        pair?previousOcr.timestamp:-1):null;
+        Label tab=nav!=null&&nav.tab>=0?screenLabels.get(nav.tab):null;
+        Label home=nav!=null&&nav.home>=0?screenLabels.get(nav.home):null;
         String joined=Rules.norm(text.toString());
         // In-app confirmations must be backed by an actual accessibility button;
         // OCR-only '允许' is never clicked as authorization.
@@ -280,11 +279,10 @@ public final class ListenService extends AccessibilityService {
         int remaining=remainingTime(labels,pair?frame:null);
         MinuteGeometry.Card minuteCard=Rules.minutePanel(joined)?MinuteGeometry.choose(tokens,metrics.widthPixels,metrics.heightPixels):new MinuteGeometry.Card(0,0,-1);
         int upgradeClose=Rules.minuteUpgradePopup(joined)?MinuteGeometry.upgradeClose(tokens,metrics.widthPixels,metrics.heightPixels):-1;
-        boolean tab=find(navTop,TAB)!=null;
         Engine.Screen screen=new Engine.Screen(pkg,text.toString(),
-            tab,entry,find(screenLabels,Rules.JUMP)!=null,find(screenLabels,Rules.CLOSE)!=null,
-            find(navBottom,Rules.HOME)!=null,strip!=null,prompt,permission,
-            Rules.wrongDailyPage(joined),tab&&Rules.any(joined,"加载中","正在加载"),minuteEntry,remaining,minuteCard.amount,minuteCard.dwell,minuteCard.button>=0);
+            tab!=null,entry,find(screenLabels,Rules.JUMP)!=null,find(screenLabels,Rules.CLOSE)!=null,
+            home!=null,nav!=null&&nav.canSwipe,prompt,permission,
+            Rules.wrongDailyPage(joined),nav!=null&&nav.waiting,minuteEntry,remaining,minuteCard.amount,minuteCard.dwell,minuteCard.button>=0);
         Engine.Action action=engine.tick(screen,time);
         if(action!=Engine.Action.NONE&&action!=Engine.Action.STOP&&!authorized()){
             release(root);disconnect("执行前服务授权已变化");return;
@@ -296,9 +294,12 @@ public final class ListenService extends AccessibilityService {
             AccessDiagnostics.saveProgress(this,engine.progress());
         boolean ok=true;
         switch(action){
-            case OPEN_HOME:ok=tapNavigation(find(navBottom,Rules.HOME),windowId);break;
-            case REVEAL_TAB:ok=revealTabStrip(strip);break;
-            case OPEN_TAB:ok=tapNavigation(find(navTop,TAB),windowId);break;
+            case OPEN_HOME:ok=openNavigation(home,windowId);break;
+            case REVEAL_TAB:
+                ok=nav!=null&&nav.canSwipe&&revealTabStrip(nav.row);
+                if(ok)navigation.afterSwipe(nav.row,generation+1);
+                break;
+            case OPEN_TAB:ok=openNavigation(tab,windowId);break;
             case NAV_BACK:ok=stillMusic()&&performGlobalAction(GLOBAL_ACTION_BACK);break;
             case CANCEL_LAUNCH: case CONFIRM_LAUNCH:ok=handleLaunch(pkg,windowId,treeText,action);break;
             case OPEN_AD:ok=click(root,screenLabels,Rules.ENTRY);break;
@@ -317,6 +318,11 @@ public final class ListenService extends AccessibilityService {
         }
         release(root);
         if(action!=Engine.Action.NONE && action!=Engine.Action.STOP){generation++;ocr=null;previousOcr=null;if(!ok)engine.actionFailed(action,time);}
+        if(nav!=null&&(action==Engine.Action.OPEN_HOME||action==Engine.Action.REVEAL_TAB
+                ||action==Engine.Action.OPEN_TAB||action==Engine.Action.NAV_BACK)){
+            AccessDiagnostics.record(this,"导航 · "+action.name()+(ok?" 已发出":" 已拦截或未执行"),
+                pkg,engine.state.name(),engine.rounds,engine.pieces,engine.earnedMinutes,true);
+        }
         if(engine.active() && action==Engine.Action.NONE && allowOcr && !ocrBusy && time-lastCapture>=1000 && needsOcr(screen) && !screen.permissionPrompt && !screen.launchConfirm)capture();
         updateStatus();
     }
@@ -436,7 +442,7 @@ public final class ListenService extends AccessibilityService {
             Label button=cancel?find(labels,Rules.CANCEL_LAUNCH):launchButton(labels,text);
             // The dialog can be gone by the time a gesture is dispatched.
             // Use only a verified node in the original active window.
-            return button!=null&&clickNode(fresh,button,new int[]{0},0,pkg,window,true,SystemClock.uptimeMillis()+150);
+            return button!=null&&clickNode(fresh,button,new int[]{0},0,pkg,window,ClickMode.BUTTON,SystemClock.uptimeMillis()+150);
         }finally{release(fresh);}
     }
     private android.util.DisplayMetrics screenMetrics(){
@@ -445,14 +451,23 @@ public final class ListenService extends AccessibilityService {
     }
     private static List<NavGeometry.Token> navTokens(List<Label> labels){
         List<NavGeometry.Token> out=new ArrayList<>();
-        for(Label l:labels)out.add(new NavGeometry.Token(l.text,l.bounds.left,l.bounds.top,l.bounds.right,l.bounds.bottom));
+        for(Label l:labels)out.add(new NavGeometry.Token(l.text,l.bounds.left,l.bounds.top,l.bounds.right,l.bounds.bottom,l.selected,l.fromOcr));
         return out;
     }
-    private static List<Label> selectLabels(List<Label> labels,List<Integer> indexes){
-        List<Label> out=new ArrayList<>();for(int i:indexes)out.add(labels.get(i));return out;
+    // The verified label itself can be clicked, never its parent card.
+    // On devices exposing a static text node use its own checked center.
+    private boolean openNavigation(Label label,int window){
+        if(label==null||!authorized())return false;
+        if(label.fromOcr)return tapPoint(label,window);
+        AccessibilityNodeInfo fresh=taskRoot();
+        try{
+            // No fall-through to old coordinates when the current tree has
+            // changed, the node is disabled, or traversal ran out of time.
+            ClickMode mode=engine.retryingTab()?ClickMode.NAV_CENTER:ClickMode.NAVIGATION;
+            return clickNode(fresh,label,new int[]{0},0,Rules.MUSIC,window,mode,
+                    SystemClock.uptimeMillis()+180);
+        }finally{release(fresh);}
     }
-    // Navigation deliberately uses the verified label's own center. A clickable
-    // ancestor may span a whole recommendation card or adjacent tab.
     private boolean tapNavigation(Label label,int expectedWindow){
         return tapPoint(label,expectedWindow);
     }
@@ -467,21 +482,27 @@ public final class ListenService extends AccessibilityService {
         return dispatchGesture(new GestureDescription.Builder().addStroke(new GestureDescription.StrokeDescription(path,0,65)).build(),
             new GestureResultCallback(){@Override public void onCancelled(GestureDescription gesture){}},handler);
     }
-    private boolean revealTabStrip(Rect row){
-        if(row==null||!stillMusic()||now()-lastNavigationGesture<1700)return false;
+    private boolean revealTabStrip(NavGeometry.Row row){
+        if(row==null||!authorized()||!stillMusic())return false;
         android.util.DisplayMetrics m=screenMetrics();
-        float y=row.centerY(),left=Math.max(dp(20),row.left),right=Math.min(m.widthPixels-dp(20),row.right);
+        float y=row.y,right=Math.min(m.widthPixels-dp(20),row.right);
+        float left=Math.max(Math.max(dp(20),row.left),right-m.widthPixels*.40f);
         if(right-left<m.widthPixels*.15f||y<=0||y>m.heightPixels*.145f)return false;
-        // The recording confirms the free-listening tab is to the right.
-        // Never swipe cards or blindly reverse direction.
+        if(overlay!=null){
+            int[] xy=new int[2];overlay.getLocationOnScreen(xy);
+            Rect controls=new Rect(xy[0],xy[1],xy[0]+overlay.getWidth(),xy[1]+overlay.getHeight());
+            if(controls.intersects((int)left,row.y-1,(int)right,row.y+1))return false;
+        }
         Path path=new Path();path.moveTo(right,y);path.lineTo(left,y);
-        lastNavigationGesture=now();
-        return dispatchGesture(new GestureDescription.Builder().addStroke(new GestureDescription.StrokeDescription(path,0,330)).build(),
+        return dispatchGesture(new GestureDescription.Builder().addStroke(new GestureDescription.StrokeDescription(path,0,350)).build(),
                 new GestureResultCallback(){@Override public void onCancelled(GestureDescription gesture){}},handler);
     }
     private static final class Label{
-        final String text;final Rect bounds;final boolean fromOcr;
-        Label(String text,Rect bounds,boolean fromOcr){this.text=text;this.bounds=new Rect(bounds);this.fromOcr=fromOcr;}
+        final String text;final Rect bounds;final boolean fromOcr,selected;
+        Label(String text,Rect bounds,boolean fromOcr){this(text,bounds,fromOcr,false);}
+        Label(String text,Rect bounds,boolean fromOcr,boolean selected){
+            this.text=text;this.bounds=new Rect(bounds);this.fromOcr=fromOcr;this.selected=selected;
+        }
     }
     private static final class OcrFrame{
         final long generation,timestamp;final List<Label> labels;
@@ -496,8 +517,8 @@ public final class ListenService extends AccessibilityService {
         if(n.isVisibleToUser()&&!n.isPassword()){
             Rect r=new Rect();n.getBoundsInScreen(r);
             CharSequence t=n.getText(),d=n.getContentDescription();
-            if(t!=null&&t.length()>0&&t.length()<=2048)out.add(new Label(t.toString(),r,false));
-            if(d!=null&&d.length()>0&&d.length()<=2048)out.add(new Label(d.toString(),r,false));
+            if(t!=null&&t.length()>0&&t.length()<=2048)out.add(new Label(t.toString(),r,false,n.isSelected()));
+            if(d!=null&&d.length()>0&&d.length()<=2048)out.add(new Label(d.toString(),r,false,n.isSelected()));
         }
         int count=n.getChildCount();
         for(int i=0;i<count&&visited[0]<maxNodes&&SystemClock.uptimeMillis()<deadline;i++){
@@ -523,7 +544,7 @@ public final class ListenService extends AccessibilityService {
         if(root==null||root.getWindowId()!=observedWindowId||!stillMusic())return false;
         Label l=find(labels,choices);if(l==null)return false;
         // First use the accessibility action for the exact identified label and a bounded ancestor.
-        if(!l.fromOcr&&clickNode(root,l,new int[]{0},0,Rules.MUSIC,root.getWindowId(),false,SystemClock.uptimeMillis()+160))return true;
+        if(!l.fromOcr&&clickNode(root,l,new int[]{0},0,Rules.MUSIC,root.getWindowId(),ClickMode.TASK,SystemClock.uptimeMillis()+160))return true;
         // Screen coordinates are derived from the current matched text, not device-specific presets.
         if(!stillMusic()||l.bounds.isEmpty()||l.bounds.centerX()<0||l.bounds.centerY()<0)return false;
         android.util.DisplayMetrics metrics=screenMetrics();
@@ -543,15 +564,20 @@ public final class ListenService extends AccessibilityService {
                     stop("点击手势被系统取消，已暂停");
             }},handler);
     }
+    private enum ClickMode { BUTTON, NAVIGATION, NAV_CENTER, TASK }
     private boolean clickNode(AccessibilityNodeInfo n,Label label,int[] visited,int depth,
-                              String pkg,int window,boolean dialog,long deadline){
+                              String pkg,int window,ClickMode mode,long deadline){
         if(n==null||depth>32||visited[0]++>=850||SystemClock.uptimeMillis()>=deadline
                 ||!Rules.sameWindow(pkg,window,n.getPackageName(),n.getWindowId()))return false;
         Rect r=new Rect();n.getBoundsInScreen(r);
         String t=n.getText()==null?"":n.getText().toString();String d=n.getContentDescription()==null?"":n.getContentDescription().toString();
-        if(n.isVisibleToUser()&&n.isEnabled()&&r.equals(label.bounds)&&(Rules.norm(t).equals(Rules.norm(label.text))||Rules.norm(d).equals(Rules.norm(label.text)))){
+        if(n.isVisibleToUser()&&n.isEnabled()&&!n.isPassword()&&r.equals(label.bounds)&&(Rules.norm(t).equals(Rules.norm(label.text))||Rules.norm(d).equals(Rules.norm(label.text)))){
+            // Some tab views acknowledge ACTION_CLICK but never change
+            // page. On a retry, use only this freshly matched label's center.
+            if(mode==ClickMode.NAV_CENTER)return authorized()&&tapPoint(label,window);
             if(n.isClickable())return authorized()&&sameForeground(pkg,window)&&n.performAction(AccessibilityNodeInfo.ACTION_CLICK);
-            if(dialog)return false;
+            if(mode==ClickMode.BUTTON)return false;
+            if(mode==ClickMode.NAVIGATION)return authorized()&&tapPoint(label,window);
             AccessibilityNodeInfo parent=n.getParent();
             for(int i=0;parent!=null&&i<3;i++){
                 AccessibilityNodeInfo next=null;
@@ -559,7 +585,7 @@ public final class ListenService extends AccessibilityService {
                     long maxArea=Math.max(1L,(long)r.width()*r.height())*12L;
                     if(!Rules.sameWindow(pkg,window,parent.getPackageName(),parent.getWindowId())
                             ||!p.contains(r)||(long)p.width()*p.height()>maxArea)return false;
-                    if(parent.isVisibleToUser()&&parent.isEnabled()&&parent.isClickable())
+                    if(parent.isVisibleToUser()&&parent.isEnabled()&&!parent.isPassword()&&parent.isClickable())
                         return authorized()&&sameForeground(pkg,window)&&parent.performAction(AccessibilityNodeInfo.ACTION_CLICK);
                     next=parent.getParent();
                 }finally{release(parent);}parent=next;
@@ -568,7 +594,7 @@ public final class ListenService extends AccessibilityService {
         }
         for(int i=0;i<n.getChildCount()&&visited[0]<850&&SystemClock.uptimeMillis()<deadline;i++){
             AccessibilityNodeInfo child=n.getChild(i);
-            try{if(clickNode(child,label,visited,depth+1,pkg,window,dialog,deadline))return true;}
+            try{if(clickNode(child,label,visited,depth+1,pkg,window,mode,deadline))return true;}
             finally{release(child);}
         }
         return false;

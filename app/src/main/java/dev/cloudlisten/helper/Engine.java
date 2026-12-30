@@ -54,6 +54,9 @@ final class Engine {
     private long begun, entered, externalSince, rewardAt, lastClose;
     private boolean reward, usedBack, closeIssued, externalQualified;
     private long navActionAt, confirmAt, permissionSince, unknownExternalSince, retryAt;
+    private Action lastNav=Action.NONE;
+    private long partialSince=-1;
+    private boolean recentered;
     private int tabAttempts, homeAttempts, revealAttempts, navBackAttempts, confirms, packageChanges, returnAttempts;
     private boolean launchPromptActive;
     private String externalPackage = "";
@@ -68,6 +71,7 @@ final class Engine {
     void start(long now) {
         begun=now;rewardAt=lastClose=0; pieces=minuteClaims=earnedMinutes=rounds=dwell=0; lastTick=now; reward=false;
         kind=mode==Mode.MINUTES?Mode.MINUTES:Mode.PUZZLE;baseline=candidateValue=-1;candidateAt=roundStart=0;minuteStage=groupConfirmed=expectedStage=0;upgradeDismissed=false;upgradeDismissAt=0;upgradeAttempts=0;
+        lastNav=Action.NONE;partialSince=-1;recentered=false;
         navActionAt=confirmAt=permissionSince=unknownExternalSince=retryAt=0;
         tabAttempts=homeAttempts=revealAttempts=navBackAttempts=confirms=packageChanges=returnAttempts=0;
         resetAd();reviewPageSince=-1;jdCancelledOnce=false;
@@ -202,6 +206,59 @@ final class Engine {
             &&action!=Action.JUMP&&action!=Action.OPEN_AD&&action!=Action.OPEN_MINUTE_CARD
             &&action!=Action.CONFIRM_LAUNCH&&action!=Action.CANCEL_LAUNCH&&action!=Action.RETURN_MUSIC;
     }
+    boolean retryingTab(){return lastNav==Action.OPEN_TAB&&tabAttempts>1;}
+    private Action navigate(Action action,long now,String why){
+        navActionAt=now;lastNav=action;message=why;partialSince=-1;
+        return action;
+    }
+    private Action findFreeListen(Screen s,long now){
+        long since=lastNav==Action.NONE?Long.MAX_VALUE:now-navActionAt;
+        // The strip can be read before the contents below it. If the timer
+        // or puzzle title is already arriving, do not leave the current page.
+        boolean partial=Rules.any(s.text,"免费听时长剩余","拼图得24小时免费听");
+        boolean loading=Rules.any(s.text,"正在加载","加载中");
+        if(s.wrongDaily){
+            if(since<1700)return Action.NONE;
+            if(navBackAttempts>=2)return halt(now,"多次误入每日推荐，已停止避免循环");
+            navBackAttempts++;
+            return navigate(Action.NAV_BACK,now,"已进入每日推荐详情，返回后重新找标签");
+        }
+        if(partial||loading&&(s.tab||lastNav==Action.OPEN_TAB)){
+            if(partialSince<0)partialSince=now;
+            if(now-partialSince<(partial?10000:5000)){
+                message="免费听页面加载中，等待内容显示";return Action.NONE;
+            }
+            if(partial&&!s.tab){
+                message="已检测到免费听内容，请核对任务入口";return Action.NONE;
+            }
+        }else partialSince=-1;
+        if(s.navLoading){
+            message="等待导航栏稳定或免费听内容加载";return Action.NONE;
+        }
+        // Verify the outcome before another gesture. A visible tab after
+        // scrolling needs much less time than a page change after a tap.
+        long wait=lastNav==Action.OPEN_TAB?(s.tab?3800:6500):
+                lastNav==Action.REVEAL_TAB?(s.tab?1050:1800):1700;
+        if(since<wait)return Action.NONE;
+        if(s.tab&&tabAttempts<(recentered?4:3)){
+            tabAttempts++;
+            return navigate(Action.OPEN_TAB,now,tabAttempts==1?"打开顶部的免费听标签":"上次未切页，重新打开免费听");
+        }
+        if(!s.tab&&s.strip&&revealAttempts<(recentered?5:4)){
+            revealAttempts++;
+            return navigate(Action.REVEAL_TAB,now,"向左滑动顶部标签栏，查找免费听");
+        }
+        if(!partial&&s.home&&homeAttempts<2){
+            boolean retry=tabAttempts>0||revealAttempts>0;
+            if(!retry||!recentered){
+                if(retry)recentered=true;
+                homeAttempts++;
+                return navigate(Action.OPEN_HOME,now,retry?"导航没有变化，回首页重新定位":"先回到网易云首页");
+            }
+        }
+        message=tabAttempts>0||revealAttempts>0?"请手动切到顶部免费听标签，识别后继续":"等待识别首页导航栏";
+        return Action.NONE;
+    }
     Action tick(Screen s,long now) {
         if (!active()) return Action.NONE;
         if (expired(now)) return halt(now,"任务达到12分钟上限，已暂停");
@@ -280,6 +337,12 @@ final class Engine {
             }
             if(page){go(State.NEXT,now,confirmedMessage());return Action.NONE;}
         }
+        if(music&&state==State.NAVIGATE){
+            if(now-entered>70_000)return halt(now,"未能确认免费听入口，请手动打开免费听页面后再试");
+            if(Rules.startupAd(s.text)){
+                message="等待网易云开屏广告结束";return Action.NONE;
+            }
+        }
         if (music && mode==Mode.PUZZLE && Rules.goal(s.text)) return done(now,"页面显示拼图目标已完成或剩余时长接近24小时，请核对");
         if (page && (state==State.NAVIGATE||state==State.NEXT)) {
             if(choose(s)==Mode.MINUTES&&Rules.minuteDailyLimit(s.text))return done(now,"30分钟任务显示已达领取上限");
@@ -307,7 +370,7 @@ final class Engine {
                 if (panel && (mode==Mode.MINUTES||mode==Mode.AUTO)) {
                     if(navActionAt==0||now-navActionAt>=3500){
                         if(navBackAttempts>=2)return halt(now,"无法从已有30分钟面板返回首页读取时长");
-                        navBackAttempts++;navActionAt=now;return Action.NAV_BACK;
+                        navBackAttempts++;return navigate(Action.NAV_BACK,now,"关闭已有面板，重新读取剩余时长");
                     }
                     return Action.NONE;
                 }
@@ -316,25 +379,11 @@ final class Engine {
                     message="等待上一轮奖励提示消失";return Action.NONE;
                 }
                 if (page && ready(s)) return launch(now,s);
-                if (now-entered>70_000) return halt(now,"自动寻找免费听入口超时，请检查网易云版本或活动是否开放");
-                // A selected tab may still be loading its content. Never navigate away
-                // from the puzzle page while waiting for its action button.
-                if (page || s.navLoading) {message=page&&choose(s)==Mode.MINUTES&&s.remaining<0?"等待识别免费听剩余时长":"等待免费听任务入口加载";return Action.NONE;}
-                if (navActionAt!=0 && now-navActionAt<3500) return Action.NONE;
-                if (s.wrongDaily) {
-                    if (navBackAttempts>=2) return halt(now,"多次误入每日推荐，已停止避免循环");
-                    navBackAttempts++;navActionAt=now;message="识别到每日推荐详情，返回后重新寻找导航栏";return Action.NAV_BACK;
+                if(page){
+                    message=choose(s)==Mode.MINUTES&&s.remaining<0?"等待识别免费听剩余时长":"已打开免费听，等待任务入口加载";
+                    return Action.NONE;
                 }
-                if (s.tab && tabAttempts<3) {
-                    tabAttempts++;navActionAt=now;message="点击经相邻标签验证的免费听入口";return Action.OPEN_TAB;
-                }
-                if (!s.tab && s.strip && revealAttempts<4) {
-                    revealAttempts++;navActionAt=now;message="仅向左滑动已确认的顶部标签栏";return Action.REVEAL_TAB;
-                }
-                if (!s.strip && !s.tab && s.home && homeAttempts<2) {
-                    homeAttempts++;navActionAt=now;message="先回到网易云首页";return Action.OPEN_HOME;
-                }
-                message="等待识别可靠的首页导航栏";return Action.NONE;
+                return findFreeListen(s,now);
             case MINUTE_PANEL:
                 if(!music){
                     if(now-entered>18000)return halt(now,"30分钟面板未打开");

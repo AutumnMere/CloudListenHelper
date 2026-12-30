@@ -111,7 +111,7 @@ final class AccessDiagnostics {
     static int rounds(Context c){return prefs(c).getInt("rounds",0);}
     static String report(Context c,boolean connected){
         SharedPreferences sp=prefs(c);
-        StringBuilder b=new StringBuilder("云听助手 v0.1.9 中断诊断\n");
+        StringBuilder b=new StringBuilder("云听助手 v0.1.10 中断诊断\n");
         b.append("Android ").append(Build.VERSION.RELEASE).append(" / SDK ").append(Build.VERSION.SDK_INT)
             .append(" / ").append(Build.MANUFACTURER).append('\n')
             .append("当前授权：").append(accessLabel(configured(c))).append('\n')

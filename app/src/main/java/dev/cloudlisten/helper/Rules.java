@@ -9,10 +9,14 @@ import java.util.regex.Pattern;
 final class Rules {
     static final String MUSIC = "com.netease.cloudmusic";
     static final String SELF = "dev.cloudlisten.helper";
-    static final String[] TAB = {"免费听","免费听，已选中","免费听，未选中","免费听，标签"};
-    static final String[] HOME = {"首页","首页，已选中","首页，未选中"};
+    static final String[] TAB = {"免费听"};
+    static final String[] HOME = {"首页"};
     static final String[] STRIP = {"心动","推荐","音乐","梵克雅宝","播客","听书","发现"};
     static final String[] HOME_PEERS = {"搜索","笔记","我的"};
+    static boolean startupAd(String text){
+        return any(text,"点击或扭动手机","点击或摇动手机","摇动手机跳转","扭动手机跳转")||
+                contains(text,"跳过")&&any(text,"广告","摇一摇","扭一扭","跳转至小程序");
+    }
     static boolean wrongDailyPage(String joined) {
         return any(joined,"默认推荐") && any(joined,"风格推荐","历史日推","根据你的音乐口味生成");
     }

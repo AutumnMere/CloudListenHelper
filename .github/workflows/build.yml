@@ -77,5 +77,5 @@ jobs:
             echo "Release $tag already exists. Keeping its original APK."
             exit 0
           fi
-          gh release create "$tag" "$file" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "云听助手 $tag" --notes "减少跨应用无障碍访问，识别京东二次网页跳转，支持重新授权后手动继续。可在任务设置中选择避开京东跳转。预览版关闭调试，使用测试签名，尚未在 vivo 真机验证。请遵守活动规则。" --prerelease
+          gh release create "$tag" "$file" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "云听助手 $tag" --notes "改进免费听入口定位。等待开屏和标签稳定，减少误点每日推荐，识别加载延迟及滑动未生效，必要时回首页重新定位。包含京东二次网页跳转处理、可选避开京东及重新授权后手动继续。预览版使用临时测试签名，尚未在 vivo 真机验证。请遵守活动规则。" --prerelease
           gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json url,assets
